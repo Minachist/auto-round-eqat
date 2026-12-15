@@ -227,6 +227,28 @@ class EvalArgumentParser(argparse.ArgumentParser):
             help="Random seed for image generation reproducibility. "
             "Using the same seed produces identical results across runs.",
         )
+        kld_args = self.add_argument_group("KL divergence to a reference model (auto_round.eval.kld)")
+        kld_args.add_argument(
+            "--ref_model", default=None, type=str, help="The model the checkpoint was quantized from (e.g. BF16)."
+        )
+        kld_args.add_argument(
+            "--kld_dataset",
+            nargs="+",
+            default=None,
+            metavar="LABEL=PATH",
+            help="Measure the full-vocabulary KL(reference || model) on these .npy / .npz files of token ids instead of "
+            "running tasks (prompt lengths: only the responses; --limit: the first N sequences). The reference runs "
+            "first and the checkpoint is written over it after, never both in memory.",
+        )
+        kld_args.add_argument(
+            "--kld_cache",
+            default=None,
+            type=str,
+            metavar="DIR",
+            help="Keep the reference's states in DIR/<label>/ and reuse them on later runs with the same reference and "
+            "data (without it they stay in host memory for this run).",
+        )
+        kld_args.add_argument("--kld_output", default=None, type=str, help="Write the KL results as JSON here.")
 
 
 def _eval_init(tasks, model_path, device, disable_trust_remote_code=False, dtype="auto"):

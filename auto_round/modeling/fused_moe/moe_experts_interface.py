@@ -246,6 +246,10 @@ def linear_loop_experts_forward(
     Returns:
         final_hidden_states: Output tensor of shape (num_tokens, hidden_dim)
     """
+    if getattr(self, "_bap_ep", None) is not None:  # Block-AP expert parallel (torchrun)
+        from auto_round.algorithms.quantization.block_ap.expert_parallel import ep_experts_forward
+
+        return ep_experts_forward(self, hidden_states, top_k_index, top_k_weights)
     logger.debug(f"Using {LINEAR_LOOP_IMPL} experts forward for {self.__class__.__name__}")
     if str(envs.AR_MOE_EXPERTS_IMPL).lower() == LINEAR_LOOP_IMPL:
         log_moe_execution_once("Grouped MoE not used", "AR_MOE_EXPERTS_IMPL=linear_loop was explicitly requested")

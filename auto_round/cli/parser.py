@@ -551,6 +551,7 @@ def build_root_parser() -> argparse.ArgumentParser:
     subparsers.add_parser("quantize", help="Quantize a model.", add_help=False)
     subparsers.add_parser("list", help="List supported algorithms or formats.", add_help=False)
     subparsers.add_parser("eval", help="Evaluate a model.", add_help=False)
+    subparsers.add_parser("refine", help="Train the scales of a quantized checkpoint end to end.", add_help=False)
     help_parser = subparsers.add_parser("help", help="Show help for the CLI or a subcommand.")
-    help_parser.add_argument("topic", nargs="?", choices=["quantize", "list", "eval"], default=None)
+    help_parser.add_argument("topic", nargs="?", choices=["quantize", "list", "eval", "refine"], default=None)
     return parser

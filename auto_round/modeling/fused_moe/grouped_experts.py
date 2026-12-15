@@ -1575,6 +1575,10 @@ def grouped_linear_experts_forward(
     """
     from auto_round.modeling.fused_moe.moe_experts_interface import linear_loop_experts_forward
 
+    if getattr(self, "_bap_ep", None) is not None:  # Block-AP expert parallel (torchrun)
+        from auto_round.algorithms.quantization.block_ap.expert_parallel import ep_experts_forward
+
+        return ep_experts_forward(self, hidden_states, top_k_index, top_k_weights)
     num_experts = _resolve_num_experts(self)
     if num_experts is None:
         _log_fallback_once("num_experts is unavailable")

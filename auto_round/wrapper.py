@@ -1447,6 +1447,8 @@ def wrapper_block(
     # (device, shape, config, search fn).
     work = []
     for n, m in block.named_modules():
+        if getattr(m, "_bap_remote", False):
+            continue  # Block-AP expert parallel: another rank owns (wraps and trains) this expert
         if type(m) in SUPPORTED_LAYER_TYPES:
             work.append((n, m, "skip" if not check_to_quantized(m) else "linear"))
         elif enable_norm_bias_tuning and "norm" in m.__class__.__name__.lower():

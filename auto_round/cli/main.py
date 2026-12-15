@@ -65,7 +65,8 @@ commands:
                 `auto_round --model <path> ...` works without naming it.
   list          List the supported quantization schemes/formats or algorithms.
   eval          Evaluate a quantized or original model.
-  help [topic]  Show this overview, or the help of `quantize`/`list`/`eval`.
+  refine        Train the scales of a quantized checkpoint end to end (E2E-QP).
+  help [topic]  Show this overview, or the help of `quantize`/`list`/`eval`/`refine`.
 
 examples:
   auto_round --model facebook/opt-125m --bits 4 --group_size 128
@@ -709,6 +710,11 @@ def run_eval(argv=None):
         args.model = args.model_name
     if args.model_name is None:
         args.model_name = args.model
+    if getattr(args, "kld_dataset", None):
+        from auto_round.eval.kld import run_kld_eval
+
+        run_kld_eval(args)
+        return
     if "llama" in args.model.lower() and not args.add_bos_token:
         logger.warning("set add_bos_token=True for llama model.")
         args.add_bos_token = True
@@ -740,7 +746,7 @@ def run_eval(argv=None):
 
 def _normalize_cli_invocation(argv):
     """Normalize legacy invocation styles to (command, rest_argv)."""
-    if argv and argv[0] in {"quantize", "list", "eval", "help"}:
+    if argv and argv[0] in {"quantize", "list", "eval", "refine", "help"}:
         return argv[0], argv[1:]
     if "--list" in argv:
         normalized = list(argv)
@@ -763,6 +769,11 @@ def _print_help(topic=None):
     if topic == "eval":
         build_eval_parser(prog="auto_round eval").print_help()
         return
+    if topic == "refine":
+        from auto_round.algorithms.quantization.e2e_qp.cli import build_refine_parser
+
+        build_refine_parser(prog="auto_round refine").print_help()
+        return
     _print_overview_help()
 
 
@@ -783,6 +794,11 @@ def run():
             return
         if command == "eval":
             run_eval(command_argv)
+            return
+        if command == "refine":
+            from auto_round.algorithms.quantization.e2e_qp.cli import run_refine
+
+            run_refine(command_argv)
             return
         start(argv=command_argv)
     except ConfigResolutionError as error:
