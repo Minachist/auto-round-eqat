@@ -15,68 +15,48 @@ import torch
 import torch.nn as nn
 
 from auto_round.parallel.distributed import (
+    NOOP_GRADIENT_SYNC,
+    GradientSynchronizer,
+    ShardedIndexSampler,
     _all_reduce_model_grads,
     _move_block_to_device,
     _noop_sync,
+    calib_batch_owner,
     is_distributed,
+    loss_scale_for_shard,
+    make_index_sampler,
+    make_rank_index_sampler,
     setup_ddp_if_needed_,
+    split_global_batch,
 )
 
 
 class TestIsDistributed:
-    """Test is_distributed with mocked torch.distributed."""
+    """is_distributed is evaluated on every call (no cache to clear)."""
 
     def test_not_initialized(self):
-        with (
-            patch("auto_round.parallel.distributed.is_distributed", return_value=False),
-            patch("torch.distributed.is_initialized", return_value=False),
-        ):
-            # Clear cache to ensure fresh evaluation
-            is_distributed.cache_clear()
-            result = is_distributed()
-            assert result is False
-
-    def test_initialized_single_device(self):
-        with (
-            patch("torch.distributed.is_initialized", return_value=True),
-            patch("torch.distributed.get_world_size", return_value=1),
-        ):
-            is_distributed.cache_clear()
-            result = is_distributed()
-            assert result is False
-
-    def test_initialized_multi_device(self):
-        with (
-            patch("torch.distributed.is_initialized", return_value=True),
-            patch("torch.distributed.get_world_size", return_value=4),
-        ):
-            is_distributed.cache_clear()
-            result = is_distributed()
-            assert result is True
-
-    def test_dist_not_initialized(self):
         with patch("torch.distributed.is_initialized", return_value=False):
-            is_distributed.cache_clear()
             assert is_distributed() is False
-            is_distributed.cache_clear()
 
-    def test_dist_initialized_single_world(self):
-        with (
-            patch("torch.distributed.is_initialized", return_value=True),
-            patch("torch.distributed.get_world_size", return_value=1),
+    def test_initialized_single_world(self):
+        with patch("torch.distributed.is_initialized", return_value=True), patch(
+            "torch.distributed.get_world_size", return_value=1
         ):
-            is_distributed.cache_clear()
             assert is_distributed() is False
-            is_distributed.cache_clear()
 
-    def test_dist_initialized_multi_world(self):
-        with (
-            patch("torch.distributed.is_initialized", return_value=True),
-            patch("torch.distributed.get_world_size", return_value=2),
+    def test_initialized_multi_world(self):
+        with patch("torch.distributed.is_initialized", return_value=True), patch(
+            "torch.distributed.get_world_size", return_value=4
         ):
-            is_distributed.cache_clear()
             assert is_distributed() is True
-            is_distributed.cache_clear()
+
+    def test_follows_process_group_lifetime(self):
+        with patch("torch.distributed.is_initialized", return_value=True), patch(
+            "torch.distributed.get_world_size", return_value=2
+        ):
+            assert is_distributed() is True
+        with patch("torch.distributed.is_initialized", return_value=False):
+            assert is_distributed() is False
 
 
 class TestNoopSync:
@@ -149,78 +129,124 @@ class TestAllReduceModelGrads:
 
 
 class TestSetupDdpIfNeeded:
-    """Test setup_ddp_if_needed_."""
+    """setup_ddp_if_needed_ does not wrap the block; it returns a gradient synchronizer."""
 
     def test_non_distributed_returns_block_noop(self):
         model = nn.Linear(4, 4)
-        ar = SimpleNamespace()
         with patch("auto_round.parallel.distributed.is_distributed", return_value=False):
-            block, sync_fn = setup_ddp_if_needed_(ar, model, [0])
-            assert block is model
-            assert sync_fn is _noop_sync
+            block, sync_fn = setup_ddp_if_needed_(SimpleNamespace(), model, [0])
+        assert block is model
+        assert sync_fn is NOOP_GRADIENT_SYNC
 
     def test_non_distributed_respects_device_list(self):
-        """Device list is passed but distributed is off, so DDP not used."""
         model = nn.Linear(4, 4)
-        ar = SimpleNamespace()
         with patch("auto_round.parallel.distributed.is_distributed", return_value=False):
-            block, sync_fn = setup_ddp_if_needed_(ar, model, [0, 1])
-            assert block is model
-            assert sync_fn is _noop_sync
+            block, sync_fn = setup_ddp_if_needed_(SimpleNamespace(), model, [0, 1])
+        assert block is model
+        assert sync_fn is NOOP_GRADIENT_SYNC
 
-    def test_single_device_ddp(self):
-        """Distributed with single GPU per rank wraps with DDP."""
-        if not torch.cuda.is_available():
-            pytest.skip("CUDA not available")
-        model = nn.Linear(4, 4).to("cpu")
-
-        with (
-            patch("torch.distributed.is_initialized", return_value=True),
-            patch("torch.distributed.get_world_size", return_value=2),
-            patch("torch.distributed.get_rank", return_value=0),
-            patch("torch.nn.parallel.DistributedDataParallel"),
-        ):
-            ar = SimpleNamespace()
-            block, sync_fn = setup_ddp_if_needed_(ar, model, [0])
-            assert sync_fn is _noop_sync
-
-    def test_single_device_returns_noop_when_distributed(self):
-        """Test the multi-GPU case which doesn't need to move to GPU device."""
-        with patch("auto_round.parallel.distributed.is_distributed", return_value=True):
-            block = nn.Linear(4, 4)
-            with patch("torch.distributed.get_rank", return_value=0):
-                # Use multi-device path which doesn't actually move to GPU
-                block, sync_fn = setup_ddp_if_needed_(None, block, [0, 1])
-            # Multi-device path returns a manual reduce sync fn
-            assert sync_fn is not _noop_sync
-
-    def test_multi_device_uses_manual_reduce(self):
-        with patch("auto_round.parallel.distributed.is_distributed", return_value=True):
-            block = nn.Linear(4, 4)
-            with patch("torch.distributed.get_rank", return_value=0):
-                block, sync_fn = setup_ddp_if_needed_(None, block, [0, 1])
-            # Should return a custom sync function
-            assert sync_fn is not _noop_sync
-            # Calling sync_fn should call _all_reduce_model_grads
-            with patch("auto_round.parallel.distributed._all_reduce_model_grads") as mock_reduce:
-                sync_fn()
-                mock_reduce.assert_called_once()
-
-    def test_multi_device_manual_reduce(self):
-        """Distributed with multiple GPUs per rank returns manual sync."""
-        if not torch.cuda.is_available():
-            pytest.skip("CUDA not available")
-
+    def test_distributed_does_not_wrap_block(self):
         model = nn.Linear(4, 4)
-
-        with (
-            patch("torch.distributed.is_initialized", return_value=True),
-            patch("torch.distributed.get_world_size", return_value=4),
-            patch("torch.distributed.get_rank", return_value=0),
+        with patch("auto_round.parallel.distributed.is_distributed", return_value=True), patch(
+            "torch.cuda.is_available", return_value=False
         ):
-            ar = SimpleNamespace()
-            block, sync_fn = setup_ddp_if_needed_(ar, model, [0, 1])
-            # Should not be the noop
-            assert sync_fn is not _noop_sync
-            # Calling it should not raise
-            sync_fn()
+            block, sync_fn = setup_ddp_if_needed_(None, model, [])
+        assert block is model
+        assert isinstance(sync_fn, GradientSynchronizer)
+
+
+class TestNoopGradientSync:
+    def test_all_methods_are_noops(self):
+        NOOP_GRADIENT_SYNC()
+        NOOP_GRADIENT_SYNC.start()
+        NOOP_GRADIENT_SYNC.wait()
+
+
+class TestWorkPartitioning:
+    @pytest.mark.parametrize("global_bs,world", [(8, 2), (7, 2), (5, 3), (1, 1), (2, 3)])
+    def test_split_global_batch_sums_and_balances(self, global_bs, world):
+        parts = split_global_batch(global_bs, world)
+        assert len(parts) == world
+        assert sum(parts) == global_bs
+        assert max(parts) - min(parts) <= 1
+
+    def test_calib_batch_owner_round_robin(self):
+        assert [calib_batch_owner(i, 3) for i in range(7)] == [0, 1, 2, 0, 1, 2, 0]
+
+    def test_loss_scale_sum_is_one(self):
+        assert loss_scale_for_shard(3, 8, "sum") == 1.0
+
+    def test_loss_scale_mean_is_share(self):
+        assert loss_scale_for_shard(3, 8, "mean") == 3 / 8
+        parts = split_global_batch(7, 3)
+        assert sum(loss_scale_for_shard(p, 7, "mean") for p in parts) == pytest.approx(1.0)
+
+
+class TestShardedIndexSampler:
+    def test_epoch_covers_shard_without_replacement(self):
+        sampler = ShardedIndexSampler(12, 4, seed=1, rank=0)
+        seen = [i for _ in range(3) for i in sampler.next_batch()]
+        assert sorted(seen) == list(range(12))
+
+    def test_reproducible_per_seed_and_rank(self):
+        a = ShardedIndexSampler(16, 4, seed=7, rank=1)
+        b = ShardedIndexSampler(16, 4, seed=7, rank=1)
+        assert [a.next_batch() for _ in range(6)] == [b.next_batch() for _ in range(6)]
+
+    def test_independent_of_global_random(self):
+        import random
+
+        a = ShardedIndexSampler(16, 4, seed=7, rank=0)
+        random.random()
+        b = ShardedIndexSampler(16, 4, seed=7, rank=0)
+        assert a.next_batch() == b.next_batch()
+
+    def test_rejects_batch_larger_than_shard(self):
+        with pytest.raises(ValueError):
+            ShardedIndexSampler(2, 3, seed=0, rank=0)
+
+    def test_make_index_sampler_non_distributed_is_upstream(self):
+        from auto_round.compressors.utils import IndexSampler
+
+        with patch("auto_round.parallel.distributed.is_distributed", return_value=False):
+            sampler, local_bs = make_rank_index_sampler(10, 4)
+            plain = make_index_sampler(10, 4)
+        assert isinstance(sampler, IndexSampler)
+        assert local_bs == 4
+        assert isinstance(plain, IndexSampler)
+
+    def test_make_index_sampler_under_data_parallel_draws_local_share(self):
+        with (
+            patch("auto_round.parallel.distributed.is_distributed", return_value=True),
+            patch("auto_round.parallel.distributed.get_world_size", return_value=3),
+            patch("auto_round.parallel.distributed.get_rank", return_value=2),
+        ):
+            sampler = make_index_sampler(12, 8)
+        assert isinstance(sampler, ShardedIndexSampler)
+        assert sampler.batch_size == 2  # 8 over 3 ranks -> 3, 3, 2
+
+    def test_tensor_parallel_is_not_data_parallel(self):
+        from auto_round.parallel.distributed import dp_world_size, is_data_parallel
+        from auto_round.utils.device_manager import device_manager
+
+        before = device_manager.is_tensor_parallel
+        try:
+            device_manager.set_tensor_parallel(True)
+            with (
+                patch("auto_round.parallel.distributed.is_distributed", return_value=True),
+                patch("auto_round.parallel.distributed.get_world_size", return_value=2),
+            ):
+                assert is_data_parallel() is False
+                assert dp_world_size() == 1
+        finally:
+            device_manager.set_tensor_parallel(before)
+
+
+def test_comm_device_accepts_index_and_name():
+    from auto_round.parallel.distributed import _as_comm_device
+
+    assert _as_comm_device(torch.device("cpu")) == torch.device("cpu")
+    assert _as_comm_device("cuda:1") == torch.device("cuda", 1)
+    if torch.cuda.is_available():
+        assert _as_comm_device(0) == torch.device("cuda", 0)
+        assert _as_comm_device("0") == torch.device("cuda", 0)

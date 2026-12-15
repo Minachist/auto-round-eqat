@@ -44,6 +44,15 @@ from auto_round.context.compress import CompressContext
 from auto_round.context.model import ModelContext
 from auto_round.export.formats import OutputFormat, resolve_formats
 from auto_round.logger import logger
+from auto_round.parallel.distributed import (
+    barrier,
+    get_local_rank,
+    get_rank,
+    init_distributed,
+    is_data_parallel,
+    is_main_process,
+    set_data_parallel_seed,
+)
 from auto_round.schemes import (
     QuantizationScheme,
     _handle_special_schemes,
@@ -90,6 +99,30 @@ from auto_round.utils.offload import OffloadManager, _resolve_model_dir
 # replayed many times.  Below this many SignRound iterations the one-off
 # compilation cost dominates, so compiling is pure overhead.
 MIN_ITERS_FOR_TORCH_COMPILE = 10
+
+
+def _leave_layers_to_user_config(model, predefined: list, layer_config: dict) -> list:
+    """The architecture's predefined full-precision layers, without those the user's layer_config sets explicitly.
+
+    Predefined ignores (e.g. Qwen4-Exp's hyper-connection and shared-expert projections) are substrings; they become
+    exact names with fixed_by_user, which outrank the user's patterns. A layer that one of the user's layer_config keys
+    matches (as the resolver matches them) keeps the user's setting; the others stay full precision by name. Without
+    such a layer the list is returned as it was.
+    """
+    import re
+
+    from auto_round.utils import SUPPORTED_LAYER_TYPES
+    from auto_round.utils.common import to_standard_regex
+
+    user = [re.compile(to_standard_regex(k)) for k in layer_config]
+    names = [
+        n for n, m in model.named_modules() if type(m) in SUPPORTED_LAYER_TYPES and any(p in n for p in predefined)
+    ]
+    taken = {n for n in names if any(u.search(n) for u in user)}
+    if not taken:
+        return predefined
+    logger.info(f"predefined ignore_layers left to layer_config: {compress_layer_names(sorted(taken))}")
+    return [n for n in names if n not in taken]
 
 
 @dataclass
@@ -378,6 +411,9 @@ class BaseOrchestrator:
         # Tuning hyperparameters
         self.seed = seed
         set_seed(self.seed)
+        # Every rank must be seeded identically: the calibration partition, the
+        # per-rank sampler and the wrapper initialisation all depend on it.
+        set_data_parallel_seed(self.seed)
 
         self.nblocks = nblocks
 
@@ -425,6 +461,25 @@ class BaseOrchestrator:
         # for the active device / device_list: configure it from ``device_map``
         # up front so both ModelContext and CompressContext (and any OOM fallback)
         # read the same value instead of keeping private copies.
+        #
+        # Data parallel: bring the process group up before the device is
+        # resolved, then pin this rank to its own accelerator.  ``device_map``
+        # defaults to 0, which under torchrun would put every rank on GPU 0 --
+        # never what is wanted -- so the unset/default forms are remapped to the
+        # launcher's LOCAL_RANK.  An explicitly targeted device_map is honoured.
+        # A tensor-parallel run (tp_size > 1) brings up its own process group and devices.
+        if not device_manager.is_tensor_parallel and init_distributed():
+            local_rank = get_local_rank()
+            if device_map in (None, 0, "0", "auto"):
+                device_map = str(local_rank)
+                logger.info("[rank %d] device_map -> %s (from LOCAL_RANK)", get_rank(), device_map)
+            else:
+                logger.warning(
+                    "[rank %d] running data parallel with an explicit device_map=%r; "
+                    "make sure each rank targets a different device.",
+                    get_rank(),
+                    device_map,
+                )
         device_manager.configure(device_map if device_map is not None else 0)
         model_config = self._preload_model_config(model, trust_remote_code)
 
@@ -1034,6 +1089,10 @@ class BaseOrchestrator:
                     if any(name.startswith(prefix) for prefix in block_prefixes)
                     or not any(prefix.startswith(name.split(".")[0]) for prefix in block_prefixes)
                 ]
+            if predefined_ignore_layers and isinstance(self.layer_config, dict) and self.layer_config:
+                predefined_ignore_layers = _leave_layers_to_user_config(
+                    self.model_context.model, predefined_ignore_layers, self.layer_config
+                )
             if predefined_ignore_layers:
                 logger.info(f"Using predefined ignore_layers: {compress_layer_names(predefined_ignore_layers)}")
                 # Join the raw (uncompressed) names so that get_fp_layer_names can do exact
@@ -1830,6 +1889,7 @@ class BaseOrchestrator:
             self.has_qlayer_outside_block
             and self.need_calib
             and not self._outside_block_quantized_tail_only()
+            and os.environ.get("AR_IMMEDIATE_PACK_OUTSIDE", "") in ("", "0")  # see _adjust_immediate_packing_and_saving
             and (
                 self.compress_context.formats is None
                 or "gguf" not in self.compress_context.formats[0].__class__.__name__.lower()
@@ -1839,6 +1899,21 @@ class BaseOrchestrator:
 
         if hasattr(self, "formats"):
             self._adjust_immediate_packing_and_saving()
+
+        # Data parallel: only rank 0 produces the export.  Every rank follows the
+        # same optimizer trajectory and so holds the same quantized block, which
+        # makes rank 0's copy the whole result; the others only need to keep
+        # feeding correct block outputs forward.  Letting them write too would
+        # have several processes interleaving shards into one directory.
+        if is_data_parallel() and not is_main_process():
+            self.compress_context.is_immediate_saving = False
+            self.compress_context.is_immediate_packing = False
+        logger.info(
+            "export plan: immediate packing %s, immediate saving %s, low_cpu_mem_usage %s",
+            self.compress_context.is_immediate_packing,
+            self.compress_context.is_immediate_saving,
+            self.compress_context.low_cpu_mem_usage,
+        )
 
     # backward compatible with the legacy API
     def __getattr__(self, name: str) -> Any:
@@ -1964,7 +2039,12 @@ class BaseOrchestrator:
         # layers still run the legacy capture walk - for those the old
         # restriction stands. GGUF has always bypassed this concern.
         if self.has_qlayer_outside_block and self.need_calib and not has_single_gguf_format:
-            if not self._outside_block_quantized_tail_only():
+            # AR_IMMEDIATE_PACK_OUTSIDE=1: the caller states that every quantized layer outside the blocks comes
+            # before the first block (e.g. Qwen4-Exp's hyper-connection layers), so capturing their inputs stops
+            # before any block and never runs a packed one. Without immediate packing, a run that offloads its
+            # blocks must reload the whole model to export it.
+            pre_block_only = os.environ.get("AR_IMMEDIATE_PACK_OUTSIDE", "") not in ("", "0")
+            if not self._outside_block_quantized_tail_only() and not pre_block_only:
                 self.compress_context.is_immediate_packing = False
         if not ("causallm" in self.model_context.model.__class__.__name__.lower() and not self.model_context.is_mllm):
             # TODO For tied keys, there may some issues, we haven't not verified this
@@ -2110,6 +2190,11 @@ class BaseOrchestrator:
         if not self.model_context.quantized:
             logger.warning("please run autoround.quantize first")
             return
+        # Data parallel: rank 0 owns the export.  The others wait at the barrier
+        # so the process group is torn down only after the files are on disk.
+        if is_data_parallel() and not is_main_process():
+            barrier()
+            return (self.model, []) if return_folders else self.model
         folders = []
         if self.formats is None:
             logger.info("format is not set, using default auto_round format.")
@@ -2193,6 +2278,12 @@ class BaseOrchestrator:
                 **kwargs,
             )
             folders.append(save_folder)
+
+        # Release the other ranks, which are parked in the early return above (data parallel only: under native TP
+        # the other ranks never come here; they wait in synchronized_export, and a barrier on rank 0 alone would
+        # pair with their broadcast and hang, or crash gloo)
+        if is_data_parallel():
+            barrier()
 
         if return_folders:
             if len(folders) == 1:

@@ -122,12 +122,15 @@ def _build_model_free_compressor(
     )
 
 
-def _build_model_type_ctor_kwargs(model, base_kwargs, mllm_kwargs, diffusion_kwargs) -> tuple[str, dict[str, Any]]:
+def _build_model_type_ctor_kwargs(
+    model, base_kwargs, mllm_kwargs, diffusion_kwargs, text_only=False
+) -> tuple[str, dict[str, Any]]:
     from auto_round.utils.model import detect_model_type
 
-    model_type = detect_model_type(model)
+    # text_only: a multimodal checkpoint quantized as a language model (text calibration, non-text towers untouched)
+    model_type = "llm" if text_only else detect_model_type(model)
     has_multimodal_assets = mllm_kwargs.get("processor") is not None or mllm_kwargs.get("image_processor") is not None
-    if has_multimodal_assets and model_type != "mllm":
+    if has_multimodal_assets and model_type != "mllm" and not text_only:
         model_type = "mllm"
 
     ctor_kwargs = dict(base_kwargs)
@@ -300,6 +303,7 @@ class _CompressorBuilder:
         device_map = normalize_default_device_map(device_map)
         split_kwargs = _split_entry_kwargs(kwargs, strict=bool(kwargs.get("model_free", False)))
         route_kwargs = dict(split_kwargs["route"])
+        text_only = bool(route_kwargs.pop("text_only", False))
         compressor_kwargs = dict(split_kwargs["compressor"])
         base_kwargs = dict(split_kwargs["base"])
         mllm_kwargs = dict(split_kwargs["mllm"])
@@ -500,7 +504,9 @@ class _CompressorBuilder:
             seqlen=seqlen,
             **compressor_kwargs,
         )
-        model_type, ctor_kwargs = _build_model_type_ctor_kwargs(model, base_kwargs, mllm_kwargs, diffusion_kwargs)
+        model_type, ctor_kwargs = _build_model_type_ctor_kwargs(
+            model, base_kwargs, mllm_kwargs, diffusion_kwargs, text_only=text_only
+        )
 
         # Preprocessor algorithms (AWQ, …) require a data-driven host so that
         # the per-block preprocessor lifecycle (prepare_block_group ->

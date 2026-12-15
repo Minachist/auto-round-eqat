@@ -240,6 +240,7 @@ def _build_entry_route_kwargs(args) -> dict:
     return {
         "model_free": args.model_free,
         "disable_model_free": args.disable_model_free,
+        "text_only": getattr(args, "text_only", False),
     }
 
 
@@ -620,6 +621,16 @@ def tune(args):
 
     from auto_round.utils import clear_memory
 
+    if getattr(args, "pool_int8", False):
+        os.environ["AR_POOL_COMPRESS"] = "int8"
+    if getattr(args, "pool_dir", None):
+        os.environ["AR_POOL_DIR"] = args.pool_dir
+    from auto_round.calibration.token_rows import is_token_rows, load_token_rows
+
+    if is_token_rows(args.dataset):
+        # a .npy of token ids (one sample per row, <file>_len.npy for padded rows): the batches, as the Python API takes
+        args.dataset = load_token_rows(args.dataset, args.nsamples, args.seqlen, args.batch_size)
+
     autoround: BaseCompressor = AutoRound(
         model_name,
         scheme=scheme,
@@ -641,6 +652,10 @@ def tune(args):
     )
     evaluation_context = nullcontext(True)
     parallel_config = getattr(autoround, "parallel_config", None)
+    if (parallel_config is None or parallel_config.tp_size <= 1) and int(os.environ.get("RANK", "0")) != 0:
+        # torchrun data parallel: rank 0 wrote the checkpoint and runs any evaluation; the other ranks have no export
+        # folder (evaluating nothing ended them with exit code 255)
+        return
     if parallel_config is not None and parallel_config.tp_size > 1:
         from auto_round.parallel.execution import ParallelExecution
         from auto_round.parallel.tp.evaluation import rank_zero_evaluation

@@ -26,9 +26,10 @@ import sys
 
 import torch
 
-from auto_round.calibration.llm import LLMCalibrator
+from auto_round.calibration.llm import LOSS_MASK_KEY, LLMCalibrator, masked_token_ids
 from auto_round.calibration.register import register_calibrator
 from auto_round.logger import logger
+from auto_round.parallel.distributed import calib_batch_owner, dp_rank, dp_world_size
 from auto_round.utils import to_device
 
 
@@ -164,9 +165,44 @@ class MLLMCalibrator(LLMCalibrator):
 
         # Process data through the model for calibration
         total_cnt = 0
+        # Data parallel bookkeeping; world_size == 1 leaves the loop untouched.
+        ddp_world_size = dp_world_size()
+        ddp_rank = dp_rank()
+        accepted_cnt = 0
+        if ddp_world_size > 1:
+            expected_batches = nsamples / max(1, bs)
+            if expected_batches < ddp_world_size:
+                raise ValueError(
+                    f"Data parallel needs at least one calibration batch per rank, but nsamples={nsamples} "
+                    f"with batch_size={bs} yields ~{expected_batches:.1f} batches for {ddp_world_size} ranks. "
+                    "Raise `nsamples`, lower `batch_size`, or run with fewer processes."
+                )
+        # Batches that carried an explicit loss mask / batches that went through the model.  The
+        # cached token IDs must line up one-to-one with the cached block inputs, so either every
+        # processed batch carries a mask or none does.
+        masked_batches = processed_batches = 0
         for data in self.dataloader:
             if data is None:
                 continue
+            loss_mask = data.pop(LOSS_MASK_KEY, None) if isinstance(data, dict) else None
+
+            # ── Data parallel: partition the calibration set across ranks ─────
+            # `accepted_cnt` advances identically on every rank -- it depends
+            # only on the deterministic `data is None` filter -- so the ranks
+            # agree on the split without communicating.  A rank that does not own
+            # the batch skips the template processing and the model forward; that
+            # skip is what makes calibration faster, and it is why each rank ends
+            # up caching only nsamples/world_size block inputs, which in turn
+            # halves both the per-block reference forwards and the host memory
+            # held by the activation cache.
+            if ddp_world_size > 1:
+                owner = calib_batch_owner(accepted_cnt, ddp_world_size)
+                accepted_cnt += 1
+                if owner != ddp_rank:
+                    total_cnt += bs
+                    if total_cnt >= nsamples:
+                        break
+                    continue
 
             try:
                 if isinstance(data, str):
@@ -206,13 +242,38 @@ class MLLMCalibrator(LLMCalibrator):
             except NotImplementedError:
                 pass
             except Exception as e:
+                if loss_mask is not None:
+                    # Skipping the batch would leave the block-input cache (already filled by the
+                    # hooks up to the failure) out of step with the cached loss-mask token IDs.
+                    raise
                 logger.warning(f"Calibration forward pass failed: {e}")
                 continue
 
+            processed_batches += 1
+            if loss_mask is not None:
+                if not (isinstance(data_new, dict) and isinstance(data_new.get("input_ids"), torch.Tensor)):
+                    raise ValueError(f"{LOSS_MASK_KEY} needs a dict batch with an input_ids tensor")
+                masked_batches += 1
+                self.inputs.setdefault("input_ids", []).extend(
+                    list(torch.split(masked_token_ids(data_new["input_ids"], loss_mask), 1, dim=0))
+                )
             total_cnt += bs
             if total_cnt >= nsamples:
                 break
+        if masked_batches and masked_batches != processed_batches:
+            raise ValueError(
+                f"{LOSS_MASK_KEY} was given for {masked_batches} of {processed_batches} calibration batches; "
+                "give it for every batch or none"
+            )
 
+        if ddp_world_size > 1:
+            logger.info(
+                "[rank %d] calibration shard: %d of %d accepted batches (total_cnt=%d)",
+                ddp_rank,
+                (accepted_cnt + ddp_world_size - 1 - ddp_rank) // ddp_world_size,
+                accepted_cnt,
+                total_cnt,
+            )
         if total_cnt == 0:
             logger.error("no data has been cached, please provide more data")
             sys.exit(-1)

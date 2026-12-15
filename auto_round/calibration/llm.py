@@ -35,6 +35,7 @@ from auto_round.calibration.utils import _infer_last_cache_name
 from auto_round.compressors.utils import check_skippable_keywords, init_cache, reset_params
 from auto_round.logger import logger
 from auto_round.modeling.fused_moe.replace_modules import materialize_model_
+from auto_round.parallel.distributed import calib_batch_owner, dp_rank, dp_world_size
 from auto_round.utils import (
     SUPPORTED_LAYER_TYPES,
     check_seqlen_compatible,
@@ -48,6 +49,30 @@ from auto_round.utils import (
 )
 from auto_round.utils.device import parse_available_devices
 from auto_round.utils.device_manager import device_manager, get_ar_device
+
+# A calibration batch (dict) may carry this key: a ``[batch, seq_len]`` tensor with 1 where the
+# position belongs in the block reconstruction loss and 0 where it does not (e.g. right padding of
+# variable-length samples).  It is popped before the model forward, so the model never sees it.
+LOSS_MASK_KEY = "loss_mask"
+
+
+def masked_token_ids(input_ids: torch.Tensor, loss_mask: torch.Tensor) -> torch.Tensor:
+    """Token IDs with every position where ``loss_mask == 0`` set to -100, on CPU.
+
+    This is the convention ``quantize_block`` reads (``_compute_valid_token_mask``).  Unlike the
+    pad-token matching ``LLMCalibrator.calib`` does without a mask, it does not depend on which token
+    ID the padding used: a pad ID that doubles as an EOS (Qwen's ``<|endoftext|>``) would otherwise
+    also drop the real EOS tokens from the loss.  The caller's mask is used as is (the last position
+    is not dropped on top of it).
+    """
+    if not isinstance(loss_mask, torch.Tensor) or tuple(loss_mask.shape) != tuple(input_ids.shape):
+        raise ValueError(
+            f"{LOSS_MASK_KEY} must be a tensor shaped like input_ids {tuple(input_ids.shape)}, "
+            f"got {getattr(loss_mask, 'shape', type(loss_mask))}"
+        )
+    ids = input_ids.detach().clone().to("cpu")
+    ids[loss_mask.to("cpu") == 0] = -100
+    return ids
 
 
 @register_calibrator("llm")
@@ -432,6 +457,18 @@ class LLMCalibrator(Calibrator):
         else:
             self.dataloader = self.dataset
         total_cnt = 0
+        # Data parallel bookkeeping; world_size == 1 leaves the loop untouched.
+        ddp_world_size = dp_world_size()
+        ddp_rank = dp_rank()
+        accepted_cnt = 0
+        if ddp_world_size > 1:
+            expected_batches = nsamples / max(1, bs)
+            if expected_batches < ddp_world_size:
+                raise ValueError(
+                    f"Data parallel needs at least one calibration batch per rank, but nsamples={nsamples} "
+                    f"with batch_size={bs} yields ~{expected_batches:.1f} batches for {ddp_world_size} ranks. "
+                    "Raise `nsamples`, lower `batch_size`, or run with fewer processes."
+                )
         self.model_input_samples = []
         if self.dataloader.__class__.__name__ == "BatchEncoding":
             self.dataloader = [self.dataloader.data]
@@ -441,6 +478,7 @@ class LLMCalibrator(Calibrator):
                 data = data.data
             if data is None:
                 continue
+            loss_mask = data.pop(LOSS_MASK_KEY, None) if isinstance(data, dict) else None
             if isinstance(data, torch.Tensor):
                 input_ids = data.to(self.model.device)
                 data_new = input_ids
@@ -463,15 +501,39 @@ class LLMCalibrator(Calibrator):
                     if key == "images":
                         data_new[key] = to_dtype(data_new[key], self.model.dtype)
                 input_ids = data_new["input_ids"]
-            if input_ids.shape[-1] < self.seqlen:
+            # With an explicit loss_mask the caller sets each batch's length (e.g. padded
+            # only to its own longest row), so shorter batches are kept.
+            if input_ids.shape[-1] < self.seqlen and loss_mask is None:
                 continue
+            # ── Data parallel: partition the calibration set across ranks ─────
+            # Deal accepted batches round-robin.  `accepted_cnt` only advances on
+            # batches that passed every filter above, and those filters are
+            # deterministic and identical on every rank, so all ranks agree on
+            # who owns what without communicating.  A rank that does not own the
+            # batch still counts it towards `total_cnt` (which mirrors the
+            # single-GPU stop condition) but skips the tokenizer bookkeeping and
+            # the model forward -- that skip is the whole speedup, and it is why
+            # each rank ends up caching only nsamples/world_size block inputs.
+            if ddp_world_size > 1:
+                owner = calib_batch_owner(accepted_cnt, ddp_world_size)
+                accepted_cnt += 1
+                if owner != ddp_rank:
+                    total_cnt += input_ids.shape[0] if len(input_ids.shape) > 1 else 1
+                    if total_cnt >= nsamples:
+                        break
+                    continue
             # Block losses use masked labels; whole-model forwards need the
             # original tokens and attention mask, not reconstructed labels.
             attention_mask = data_new.get("attention_mask") if isinstance(data_new, dict) else None
             self.model_input_samples.extend(self._model_input_samples(input_ids, attention_mask))
             if "input_ids" not in self.inputs:
                 self.inputs["input_ids"] = []
-            ids_to_cache = self._mask_ids_for_loss(input_ids, attention_mask)
+            # Positions excluded from the block loss are marked -100.  An explicit
+            # ``loss_mask`` in the batch is used as is; otherwise only padding is dropped.
+            if loss_mask is not None:
+                ids_to_cache = masked_token_ids(input_ids, loss_mask)
+            else:
+                ids_to_cache = self._mask_ids_for_loss(input_ids, attention_mask)
             self.inputs["input_ids"].extend(list(torch.split(ids_to_cache.to("cpu"), 1, dim=0)))
             if need_attention_mask:
                 if (
@@ -509,8 +571,11 @@ class LLMCalibrator(Calibrator):
                 # None and will internally replace it with None for block inputs, which
                 # can cause tensor concatenation / shape-mismatch issues downstream.
                 # Force the last token in each sequence to be masked out so the mask is
-                # never "all ones".
-                new_attention_mask[:, -1] = 0
+                # never "all ones".  Not with an explicit loss_mask: there the last
+                # position can be a real token in the loss (a batch padded only to its
+                # longest row), and the caller's mask is used as given.
+                if loss_mask is None:
+                    new_attention_mask[:, -1] = 0
 
             else:
                 new_attention_mask = None
@@ -550,6 +615,16 @@ class LLMCalibrator(Calibrator):
             total_cnt += input_ids.shape[0] if len(input_ids.shape) > 1 else 1
             if total_cnt >= nsamples:
                 break
+        if ddp_world_size > 1:
+            cached = len(self.inputs.get("input_ids", []))
+            logger.info(
+                "[rank %d] calibration shard: %d/%d samples (%d of %d accepted batches)",
+                ddp_rank,
+                cached,
+                total_cnt,
+                (accepted_cnt + ddp_world_size - 1 - ddp_rank) // ddp_world_size,
+                accepted_cnt,
+            )
         if total_cnt == 0:
             logger.error(
                 f"no data has been cached, please provide more data with sequence length "
@@ -624,6 +699,20 @@ class LLMCalibrator(Calibrator):
                         and key == "hidden_states"
                     ):
                         continue
+                    if key == "hidden_states" and (self.batch_size <= 1 or isinstance(value, torch.Tensor)):
+                        # AR_POOL_COMPRESS=int8: the block-input pool is int8 from the start (packed on the
+                        # device, so no bf16 copy of the pool is ever made on the host)
+                        from auto_round.algorithms.packed_pool import pack_split
+
+                        packed = pack_split(
+                            value if self.batch_size <= 1 else post_process_cache_data(self.batch_size, value, key),
+                            self.batch_dim,
+                        )
+                        if packed is not None:
+                            if not isinstance(self.inputs[name].get(key), list):
+                                self.inputs[name][key] = []
+                            self.inputs[name][key].extend(packed)
+                            continue
                     if key not in self.inputs[name].keys():  # initialization
                         data = to_device(value, device=torch.device("cpu"))
                         if data is None or key in self.shared_cache_keys:

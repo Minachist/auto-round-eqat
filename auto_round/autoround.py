@@ -237,6 +237,8 @@ class AutoRound:
                 Incompatible with calibration-based preprocessors and parallelism.
             disable_model_free (bool): Prevent automatic model-free routing.
                 Default: ``False``; eligible zero-iteration runs may auto-route.
+            text_only (bool): Quantize a multimodal checkpoint as a language model:
+                text calibration, the non-text towers left as they are. Default: ``False``.
             scale_dtype (str | torch.dtype | None): Scale dtype, e.g. ``"fp16"``,
                 ``"bf16"``, or ``"fp32"``. ``None`` (default) chooses by format.
             ignore_layers (str): Layers excluded from quantization. Default: ``""``.

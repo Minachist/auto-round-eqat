@@ -39,6 +39,7 @@ from auto_round.compressors.utils import (
 from auto_round.data_type.utils import update_block_global_scale_if_needed
 from auto_round.logger import logger
 from auto_round.modeling.fused_moe.replace_modules import materialize_model_
+from auto_round.parallel.distributed import is_data_parallel
 from auto_round.schemes import needs_nvfp_global_scale
 from auto_round.utils import (
     SUPPORTED_LAYER_TYPES,
@@ -383,12 +384,25 @@ class CompressionOrchestrator(BaseOrchestrator):
         clear_memory()
         for n, m in model.named_parameters():
             m.requires_grad_(False)
+        drop_done_blocks = self._drop_done_blocks()
 
         input_ids, input_others = self._preprocess_block_inputs(inputs)
         _bg_writer = _OneDeepWriter()
         _bg_resume = _OneDeepWriter()
         if resume_input_ids is not None:
             input_ids = resume_input_ids
+
+        if is_data_parallel():
+            # The per-rank sample count is the single number that says whether
+            # data parallel is actually splitting work; log it once so a run that
+            # silently fell back to duplicating everything is obvious.
+            from auto_round.parallel.distributed import get_rank
+
+            try:
+                n_local = len(input_ids) if isinstance(input_ids, list) else input_ids.shape[0]
+            except Exception:  # pragma: no cover - diagnostics only
+                n_local = -1
+            logger.info("[rank %d] block-input shard: %s samples", get_rank(), n_local)
 
         if pbar is None:
             pbar = tqdm(range(0, len(block_names), nblocks))
@@ -571,6 +585,10 @@ class CompressionOrchestrator(BaseOrchestrator):
                 _perf.tick("mv")
 
                 self.parallel_execution.offload_block(m)
+                if drop_done_blocks:
+                    # a non-exporting data-parallel rank of a disk-streamed model never reads this block
+                    # again (rank 0 writes the checkpoint): drop it instead of offloading and reloading it
+                    m.to("meta")
                 _perf.tick("clear")
                 clear_memory(device_list=device_manager.device_list)
                 _perf.tick("monitor")
@@ -596,7 +614,11 @@ class CompressionOrchestrator(BaseOrchestrator):
                     if resume_state is not None:
                         _bg_writer.join()  # durability before the manifest mark
 
-                if self.compress_context.low_cpu_mem_usage and not self.compress_context.is_immediate_saving:
+                if (
+                    self.compress_context.low_cpu_mem_usage
+                    and not self.compress_context.is_immediate_saving
+                    and not drop_done_blocks
+                ):
                     if nblocks == 1:
                         self._offloader(model, n, overwrite=True)
                     else:
@@ -882,6 +904,18 @@ class CompressionOrchestrator(BaseOrchestrator):
         self.model_context.quantized = True
         return self.model, self.layer_config
 
+    def _drop_done_blocks(self) -> bool:
+        """A torchrun rank other than 0 on a disk-streamed (meta skeleton) model: it never exports,
+        so its finished blocks are dropped to meta instead of being offloaded and reloaded."""
+        from auto_round.parallel.distributed import is_data_parallel, is_main_process
+
+        return (
+            is_data_parallel()
+            and not is_main_process()
+            and getattr(self.model_context, "disk_stream_model_dir", None) is not None
+            and not self.compress_context.is_immediate_saving
+        )
+
     def _quantize_data_driven(self) -> tuple[torch.nn.Module, dict[str, Any]]:
         """Data-driven quantization path — uses calibration data for optimization."""
 
@@ -1075,7 +1109,7 @@ class CompressionOrchestrator(BaseOrchestrator):
                 # alongside the already-packed one.
                 self._offloader.reload(self.model_context.model, flatten_list(all_blocks))
                 self._offloader._cleanup_tempdir()
-            elif not self.compress_context.is_immediate_saving:
+            elif not self.compress_context.is_immediate_saving and not self._drop_done_blocks():
                 self._offloader.reload(self.model_context.model)
         self._quantize_layers_outside_blocks(layer_names, all_inputs, token_ids=input_ids_cache)
 
@@ -1118,6 +1152,15 @@ class CompressionOrchestrator(BaseOrchestrator):
         always runs its active block pipeline, including for non-terminal stages.
         """
         resume_states = None
+        if envs.AR_RESUME_DIR and is_data_parallel():
+            # The resume manifest and OffloadManager's resume directory are both
+            # fixed paths shared by every process, so several ranks would fight
+            # over them. Fail loudly instead of corrupting the manifest.
+            raise RuntimeError(
+                "AR_RESUME_DIR is not supported together with data parallel (WORLD_SIZE>1): "
+                "the resume manifest and the offload directory are process-shared paths. "
+                "Unset AR_RESUME_DIR, or run single-process."
+            )
         if envs.AR_RESUME_DIR:
             if not self.compress_context.is_immediate_saving and not self.compress_context.low_cpu_mem_usage:
                 logger.warning(

@@ -560,7 +560,23 @@ class AlgorithmComposer:
 
     # ── Per-block pipeline orchestration ─────────────────────────────────────
 
-    def compress_block(
+    def compress_block(self, block, *args, **kwargs) -> tuple:
+        """:meth:`_compress_block` inside the quantizer's ``block_forward_context(block)`` when it has one
+        (Block-AP: fused RMSNorms for every forward of the block)."""
+        context = getattr(self.active_quantizer, "block_forward_context", None)
+        if context is None:
+            return self._compress_block(block, *args, **kwargs)
+        import inspect
+
+        fp_inputs = args[0] if args else kwargs.get("fp_inputs")
+        if "fp_inputs" in inspect.signature(context).parameters:
+            context = context(block, fp_inputs=fp_inputs)  # the quantizer checks the per-rank sample counts
+        else:
+            context = context(block)
+        with context:
+            return self._compress_block(block, *args, **kwargs)
+
+    def _compress_block(
         self,
         block,
         fp_inputs,
@@ -677,17 +693,20 @@ class AlgorithmComposer:
             with torch.no_grad():
                 quant_hooks, merge_stats = self._get_fp_act_hooks(block)
                 if reference_output is None or reference_invalidated:
-                    reference_output = self._collect_forward_timed(
-                        block,
-                        fp_inputs,
-                        input_others,
-                        # the declared statistics (act_max, the quantizer's
-                        # calibration_stats) are folded from the mirrors, so
-                        # hook-carrying passes may shard
-                        hook_pass=bool(quant_hooks),
-                        eager=bool(quant_hooks),
-                        merge_stats=merge_stats,
-                    )
+                    # the fp pool is dead after this pass when the q pool is the tuning input
+                    in_place = self._collect_in_place_ok() and q_inputs is not None and fp_inputs is not q_inputs
+                    with self._runner_in_place(in_place and not quant_hooks):
+                        reference_output = self._collect_forward_timed(
+                            block,
+                            fp_inputs,
+                            input_others,
+                            # the declared statistics (act_max, the quantizer's
+                            # calibration_stats) are folded from the mirrors, so
+                            # hook-carrying passes may shard
+                            hook_pass=bool(quant_hooks),
+                            eager=bool(quant_hooks),
+                            merge_stats=merge_stats,
+                        )
                     reference_next_input = getattr(block_forward_fn, "last_output_dict", None) or reference_output
                 else:
                     # No forward happened in this step, so last_output_dict may
@@ -817,7 +836,8 @@ class AlgorithmComposer:
                 new_q_input = warm_start_outputs[0]
             elif self._active_uses_quanted_input():
                 with torch.no_grad():
-                    with self._kv_qdq_context():
+                    # the tuning input is dead after the cascade: its storage takes the outputs
+                    with self._kv_qdq_context(), self._runner_in_place(self._collect_in_place_ok()):
                         new_q_input = self._collect_forward_timed(block, effective_input, input_others)
                     new_q_input = getattr(block_forward_fn, "last_output_dict", None) or new_q_input
             else:
@@ -831,6 +851,27 @@ class AlgorithmComposer:
             self._coll_ctx.release_pool()
 
         return new_q_input, reference_next_input
+
+    def _collect_in_place_ok(self) -> bool:
+        """Collections may overwrite their (dead) input pool: opted in by the quantizer
+        (``collect_in_place``), and only without preprocessors or rotations, which replay pools."""
+        return (
+            bool(getattr(self.active_quantizer, "collect_in_place", False))
+            and not self.preprocessors
+            and not self._rotation_members
+            and not getattr(self, "_preserve_weights", False)
+        )
+
+    @contextmanager
+    def _runner_in_place(self, enabled: bool):
+        """Let the next list collection of the runner write its outputs into its input tensors."""
+        runner = self.block_forward
+        previous = getattr(runner, "in_place_next", False)
+        runner.in_place_next = bool(enabled)
+        try:
+            yield
+        finally:
+            runner.in_place_next = previous
 
     def _settle_block_pool(self, block, pool):
         """Pool disposition after quantize_block; returns the pool kept for the Step-6 cascade.

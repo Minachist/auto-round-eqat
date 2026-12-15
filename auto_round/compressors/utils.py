@@ -116,6 +116,43 @@ def is_block_wfp8(ar_or_format):
     return _as_scheme(ar_or_format).is_block_wfp8()
 
 
+def _fit_shared_position_embeddings(input_others: dict, input_ids: torch.Tensor) -> None:
+    """Trim cached rotary (cos, sin) to the current batch.
+
+    ``position_embeddings`` is a shared cache key: it is captured once, with the
+    calibration batch size, and handed to every later forward unchanged.  That only
+    works while each forward uses the same batch size.  Under DDP the global batch
+    is split across ranks (e.g. 8 over 3 ranks -> 3/3/2), so a rank forwards fewer
+    rows than were cached and RoPE fails with a batch mismatch.  Calibration rows
+    share positions, so the leading rows are the right values for any smaller batch, and the first row,
+    broadcast, for a larger one (Block-AP forwards a rank's whole share of a step at once).
+
+    With calibration batches of different lengths (see ``LengthGroupedIndexSampler``)
+    the cached entry can also be longer than the forward; positions start at 0 in
+    every row, so the leading positions are the right values there too.
+    """
+    pe = input_others.get("position_embeddings")
+    if pe is None or not isinstance(input_ids, torch.Tensor) or input_ids.dim() < 3:
+        return
+    batch, seq = input_ids.shape[0], input_ids.shape[1]
+
+    def fit(v):
+        if isinstance(v, (tuple, list)):
+            return type(v)(fit(x) for x in v)
+        if isinstance(v, dict):
+            return {k: fit(x) for k, x in v.items()}
+        if isinstance(v, torch.Tensor) and v.dim() >= 3:
+            if v.shape[0] > batch:
+                v = v[:batch]
+            elif 1 <= v.shape[0] < batch:
+                v = v[:1].expand(batch, *v.shape[1:])
+            if v.shape[1] > seq:
+                v = v[:, :seq]
+        return v
+
+    input_others["position_embeddings"] = fit(pe)
+
+
 def block_forward(
     block: torch.nn.Module,
     input_ids: torch.Tensor,
@@ -152,6 +189,7 @@ def block_forward(
     from auto_round.special_model_handler import prepare_special_model_block_inputs
 
     input_others, input_tuple = prepare_special_model_block_inputs(block, input_ids, input_others, input_tuple)
+    _fit_shared_position_embeddings(input_others, input_ids)
 
     # Use the block's actual parameter name for the first positional argument.
     # For DDP-wrapped blocks, inspect the underlying module's signature.
@@ -780,6 +818,76 @@ class IndexSampler:
         batch = self.indices[self.index : self.index + self.batch_size]
         self.index += self.batch_size
         return batch
+
+
+class LengthGroupedIndexSampler:
+    """IndexSampler for calibration samples of different sequence lengths.
+
+    Calibration batches may differ in length: each batch is padded only to its own
+    longest row, and a ``loss_mask`` marks the real tokens.  Block inputs are cached
+    one sample at a time at that length, so the cache (and the tuning compute) scale
+    with the real tokens instead of ``nsamples * seqlen``.  quantize_block concatenates
+    every ``batch_size`` consecutive indices of a global batch into one forward, so
+    each such chunk must hold samples of a single length.
+
+    Each pass shuffles the samples of every length, cuts them into chunks of
+    ``batch_size``, and shuffles the chunks; ``next_batch`` hands out
+    ``global_batch_size // batch_size`` chunks and reshuffles when they run out
+    (like ``IndexSampler``).  Samples that do not fill a chunk of their length sit
+    out that pass, so give every length a multiple of ``batch_size`` rows (padding a
+    calibration batch to its longest row does exactly that).
+    """
+
+    def __init__(self, lengths: list[int], global_batch_size: int, batch_size: int) -> None:
+        if batch_size <= 0 or global_batch_size % batch_size:
+            raise ValueError(f"global batch {global_batch_size} is not a multiple of batch_size {batch_size}")
+        self.batch_size = batch_size
+        self.chunks_per_batch = global_batch_size // batch_size
+        self.groups: dict[int, list[int]] = {}
+        for index, length in enumerate(lengths):
+            self.groups.setdefault(int(length), []).append(index)
+        self.chunks: list[list[int]] = []
+        self.index = 0
+        self._reshuffle()
+        if len(self.chunks) < self.chunks_per_batch:
+            raise ValueError(
+                f"only {len(self.chunks)} same-length chunks of {batch_size}; a global batch needs {self.chunks_per_batch}"
+            )
+        left_out = len(lengths) - len(self.chunks) * batch_size
+        if left_out:
+            logger.warning(f"{left_out} calibration samples do not fill a same-length chunk and sit out each pass")
+
+    def _reshuffle(self) -> None:
+        chunks = []
+        for length in sorted(self.groups):
+            members = list(self.groups[length])
+            random.shuffle(members)
+            chunks += [
+                members[k : k + self.batch_size] for k in range(0, len(members) - self.batch_size + 1, self.batch_size)
+            ]
+        random.shuffle(chunks)
+        self.chunks, self.index = chunks, 0
+
+    def next_batch(self) -> list[int]:
+        if self.index + self.chunks_per_batch > len(self.chunks):
+            self._reshuffle()
+        batch = [i for chunk in self.chunks[self.index : self.index + self.chunks_per_batch] for i in chunk]
+        self.index += self.chunks_per_batch
+        return batch
+
+
+def calibration_sample_lengths(inputs, batch_dim: int = 0) -> list[int] | None:
+    """Sequence length of every cached block input, or None when they cannot be read.
+
+    Only for the usual layout: a list (or ``hidden_states`` list) of per-sample tensors
+    shaped ``[1, seq, ...]`` with the batch on dim 0.
+    """
+    samples = inputs.get("hidden_states") if isinstance(inputs, dict) else inputs
+    if batch_dim != 0 or not isinstance(samples, list) or not samples:
+        return None
+    if not all(isinstance(t, torch.Tensor) and t.dim() >= 3 for t in samples):
+        return None
+    return [int(t.shape[1]) for t in samples]
 
 
 def _get_quantized_layer_names_outside_blocks(model, layer_config, supported_types, quant_block_list) -> list:

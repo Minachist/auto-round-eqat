@@ -1125,6 +1125,9 @@ def estimate_tuning_block_mem(
 
     # Calculate sequence length and dtype from hidden states for output memory estimation.
     seq_len = reference_tensor.shape[1] if reference_tensor is not None and reference_tensor.ndim >= 2 else 1
+    if isinstance(hidden_states, list) and all(isinstance(t, torch.Tensor) and t.ndim >= 2 for t in hidden_states):
+        # Calibration batches padded only to their own longest row: size for the longest
+        seq_len = max([seq_len] + [t.shape[1] for t in hidden_states])
     element_size = reference_tensor.element_size() if reference_tensor is not None else 2
 
     moe_ratio, has_moe = get_moe_memory_ratio(block, config)  # ratio 1.0 for non-MoE models

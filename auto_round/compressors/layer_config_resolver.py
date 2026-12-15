@@ -389,7 +389,7 @@ def _traverse_and_expand_layer_config(
         regex_config[name] = val  # keep regex config
         for match in matched:
             if match not in exact_names:
-                layer_config[match] = val
+                layer_config[match] = copy.deepcopy(val)
 
     return layer_config, regex_config, embedding_layer_names, supported_types
 

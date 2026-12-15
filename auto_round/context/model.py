@@ -293,6 +293,12 @@ class ModelContext(BaseContext):
         # Nemotron-H Omni wrappers: restore FP32 SSM/router tensors and the gated-norm
         # group_size after loading. No-op for every other model.
         apply_nemotron_h_omni_post_load(self.model)
+        # Qwen4-Exp with AR_QWEN4_NGRAM_TABLE: the PLE n-gram table is looked up row by row from that flat copy. Done
+        # right after loading: a disk-streamed block would otherwise read the whole table (~40 GB) into every process
+        if os.environ.get("AR_QWEN4_NGRAM_TABLE"):
+            from auto_round.utils.model import install_qwen4_ngram_lookup_
+
+            install_qwen4_ngram_lookup_(self.model, self.disk_stream_model_dir)
         self._model_loaded = True
 
         # Clear tuning_device from any previous quantization passes.

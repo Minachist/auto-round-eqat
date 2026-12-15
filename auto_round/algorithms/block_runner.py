@@ -23,6 +23,8 @@ This module owns:
 
 from __future__ import annotations
 
+import os
+import uuid
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -88,6 +90,21 @@ register_block_output("GlmMoeDsaDecoderLayer", ["hidden_states", "prev_topk_indi
 
 
 # TODO wenhuach better follow heng's imp to decouple llm/diffusion
+def _entry_shapes(value):
+    if isinstance(value, torch.Tensor):
+        return tuple(value.shape)
+    if isinstance(value, (tuple, list)):
+        return tuple(_entry_shapes(v) for v in value)
+    if isinstance(value, dict):
+        return tuple((k, _entry_shapes(v)) for k, v in value.items())
+    return type(value).__name__
+
+
+def _shared_entries_differ(entries: list) -> bool:
+    first = _entry_shapes(entries[0])
+    return any(_entry_shapes(e) != first for e in entries[1:])
+
+
 def _cat_device_safe(tensors: list, dim: int) -> torch.Tensor:
     """Concatenate per-sample tensors that may live on different devices.
 
@@ -108,6 +125,103 @@ def _cat_device_safe(tensors: list, dim: int) -> torch.Tensor:
         )
         tensors = [t.to(dev) for t in tensors]
     return torch.cat(tensors, dim=dim)
+
+
+class _PoolArena:
+    """NVMe-backed storage for one calibration pool (a list of equally shaped per-sample tensors).
+
+    Enabled by ``AR_POOL_DIR=<directory>``. The block-input / reference-output pools of a large
+    calibration set (e.g. 2048 x 2048 tokens x 2560 dims in bf16 = 21 GB per pool, three pools alive at
+    once) otherwise live in host RAM. Here each pool is one file mapped with ``MAP_SHARED`` and
+    unlinked right away: the page cache holds what fits, the rest is read back from the drive, and the
+    space is returned when the last per-sample view is freed (also when the process dies).
+    The values are the same bits, so results are unchanged.
+    """
+
+    MIN_BYTES = 1 << 20  # smaller tensors (masks, ids) stay in RAM
+
+    def __init__(self, directory: str, n_slots: int, like: torch.Tensor):
+        os.makedirs(directory, exist_ok=True)
+        self.shape, self.dtype, self.slot = tuple(like.shape), like.dtype, like.numel()
+        path = os.path.join(directory, f"pool-{os.getpid()}-{uuid.uuid4().hex}.bin")
+        self.flat = torch.from_file(path, shared=True, size=n_slots * self.slot, dtype=like.dtype)
+        os.unlink(path)
+        self.n_slots, self.next = n_slots, 0
+
+    @classmethod
+    def wants(cls, t: torch.Tensor) -> bool:
+        return t.numel() * t.element_size() >= cls.MIN_BYTES
+
+    def fits(self, t: torch.Tensor) -> bool:
+        return tuple(t.shape) == self.shape and t.dtype == self.dtype and self.next < self.n_slots
+
+    def put(self, t: torch.Tensor) -> torch.Tensor:
+        k = self.next
+        self.next += 1
+        view = self.flat[k * self.slot : (k + 1) * self.slot].view(self.shape)
+        view.copy_(t.detach())
+        return view
+
+
+class _PinnedArena:
+    """Page-locked host storage for one per-sample pool, allocated in 1 GiB chunks.
+
+    The chunks come from torch's pinned (caching) host allocator, so the next block's pool of
+    the same shape reuses the freed chunks. Device-to-host copies into these views are
+    asynchronous, and the next block's host-to-device copies out of them are too.
+    """
+
+    CHUNK_BYTES = 1 << 30
+
+    def __init__(self, like: torch.Tensor, n_slots: int, remaining_bytes: int | None = None):
+        """``remaining_bytes``: the bytes of all the slots still to come when their shapes differ (calibration
+        rows of different lengths); ``None`` when all have the shape of ``like``."""
+        self.shape, self.dtype = tuple(like.shape), like.dtype
+        self.remaining = n_slots
+        self.remaining_bytes = remaining_bytes
+        self.slot_bytes = self.bytes_for(self.shape)  # one sample of the shape of ``like``
+        self.chunk, self.used = None, 0  # used: bytes of the current chunk
+
+    def bytes_for(self, shape) -> int:
+        numel = 1
+        for d in shape:
+            numel *= d
+        return numel * torch.empty((), dtype=self.dtype).element_size()
+
+    def fits(self, t: torch.Tensor) -> bool:
+        if t.dtype != self.dtype or self.remaining <= 0:
+            return False
+        return self.remaining_bytes is not None or tuple(t.shape) == self.shape
+
+    def take(self, shape=None) -> torch.Tensor:
+        shape = self.shape if shape is None else tuple(shape)
+        need = self.bytes_for(shape)
+        if self.chunk is None or self.used + need > self.chunk.numel():
+            # a 1 GiB chunk (the pinned allocator rounds to powers of two anyway), or what the remaining
+            # slots need when that is less
+            rest = self.remaining_bytes if self.remaining_bytes is not None else need * self.remaining
+            self.chunk, self.used = (
+                torch.empty(max(need, min(self.CHUNK_BYTES, rest)), dtype=torch.uint8, pin_memory=True),
+                0,
+            )
+        start = self.used
+        view = self.chunk[start : start + need].view(self.dtype).view(shape)
+        self.used += need
+        self.remaining -= 1
+        if self.remaining_bytes is not None:
+            self.remaining_bytes -= need
+        return view
+
+
+def _int8_pools() -> bool:
+    """AR_POOL_COMPRESS=int8: the pipelined collection writes int8 pools (with AR_POOL_DIR, what RAM cannot hold goes to files there)."""
+    from auto_round.algorithms.packed_pool import pool_compression
+
+    return pool_compression() is not None
+
+
+def _fast_collect_enabled() -> bool:
+    return os.environ.get("AR_FAST_COLLECT", "1").lower() not in ("0", "false", "no")
 
 
 class BlockForwardRunner:
@@ -265,7 +379,29 @@ class BlockForwardRunner:
         else:
             indices = indices.to(device=device)
 
+        # pipelined host pool -> device -> pinned host pool collection (same batches, same values)
+        if (
+            is_returned_list
+            and placement is None
+            and (not os.environ.get("AR_POOL_DIR") or _int8_pools())
+            and str(out_device) == "cpu"
+            and isinstance(inputs, list)
+            and inputs
+            and torch.is_tensor(inputs[0])
+            and not self.is_diffusion
+            and (self.parallel_execution is None or not self.parallel_execution.is_tp)
+            and _fast_collect_enabled()
+        ):
+            result = self._collect_pipelined(block, inputs, input_others, eager)
+            if result is not None:
+                return result
+
         outputs = []
+        # AR_POOL_DIR: park the returned per-sample pool on a drive instead of in host RAM (see _PoolArena)
+        pool_dir = os.environ.get("AR_POOL_DIR") if (is_returned_list and placement is None) else None
+        if pool_dir is not None and str(out_device) != "cpu":
+            pool_dir = None
+        arena = None
 
         for i in range(0, len(indices), self.batch_size):
             batch_indices = indices[i : i + self.batch_size]
@@ -294,7 +430,14 @@ class BlockForwardRunner:
                 base = len(outputs)
                 outputs.extend(item.to(placement.device_for_index(base + j)) for j, item in enumerate(output))
             else:
-                outputs.extend(item.to(out_device) for item in output)
+                for item in output:
+                    if pool_dir is not None and _PoolArena.wants(item):
+                        if arena is None:
+                            arena = _PoolArena(pool_dir, len(indices), item)
+                        if arena.fits(item):
+                            outputs.append(arena.put(item))
+                            continue
+                    outputs.append(item.to(out_device))
             del raw_output, batch_output_dict, output, batch_inputs, batch_others
 
         if not outputs:
@@ -315,6 +458,150 @@ class BlockForwardRunner:
                 self.last_output_dict["hidden_states"] = outputs
 
         return outputs
+
+    def _collect_pipelined(self, block, inputs, input_others, eager=False):
+        """All samples of a list pool through ``block``, outputs into a pinned host pool.
+
+        The batches are those of the plain loop (``batch_size`` consecutive samples; the
+        environment variable ``AR_COLLECT_BATCH`` overrides the size), so the outputs are
+        the same values. The next batch's inputs are copied to the device on a side stream
+        while the current batch computes, and the outputs go to page-locked host memory
+        with asynchronous copies; the call synchronizes once at the end.
+        Returns ``None`` (nothing done) when the block's outputs need the general path.
+        """
+        fwd_device = torch.device(self._forward_device(block))
+        if fwd_device.type != "cuda":
+            return None
+        bs = max(1, int(os.environ.get("AR_COLLECT_BATCH") or self.batch_size))
+        n = len(inputs)
+        chunks = [list(range(i, min(n, i + bs))) for i in range(0, n, bs)]
+        copy_stream = torch.cuda.Stream(fwd_device)
+        d2h_stream = torch.cuda.Stream(fwd_device)
+        main = torch.cuda.current_stream(fwd_device)
+
+        def stage(idx):
+            with torch.cuda.stream(copy_stream):
+                first = inputs[idx[0]]
+                n0 = first.shape[self.batch_dim] if first.dim() > self.batch_dim else 1
+                if self.batch_dim != 0 or any(inputs[i].shape != first.shape for i in idx):
+                    parts = [inputs[i] for i in idx]
+                    if len({p.device for p in parts}) > 1:  # int8 pools split over RAM and the GPU (AR_POOL_VRAM_GB)
+                        parts = [p.to(fwd_device, non_blocking=True) for p in parts]
+                    x = torch.cat(parts, dim=self.batch_dim).to(fwd_device, non_blocking=True)
+                else:
+                    x = torch.empty((n0 * len(idx),) + tuple(first.shape[1:]), dtype=first.dtype, device=fwd_device)
+                    for j, i in enumerate(idx):
+                        x[j * n0 : (j + 1) * n0].copy_(inputs[i], non_blocking=True)
+                event = torch.cuda.Event()
+                event.record(copy_stream)
+            return x, event
+
+        # in place: the composer marked the input pool dead after this pass, so each output goes into
+        # its sample's input tensor (no second pool alive at once)
+        in_place = bool(getattr(self, "in_place_next", False))
+        self.in_place_next = False
+        # AR_POOL_COMPRESS=int8: the outputs go to int8 pools (a bf16 input pool is not reused in place)
+        from auto_round.algorithms.packed_pool import (
+            PLACEMENT,
+            PackedActivation,
+            PackedArena,
+            packable,
+            pool_compression,
+        )
+
+        compress = pool_compression() is not None
+        self.last_output_dict = None
+        outputs, arena = [], None
+        staged = stage(chunks[0])
+        for c, idx in enumerate(chunks):
+            x, event = staged
+            main.wait_event(event)
+            x.record_stream(main)
+            if c + 1 < len(chunks):
+                staged = stage(chunks[c + 1])
+            _, batch_others = self._select_batch(
+                inputs, input_others, torch.tensor(idx, dtype=torch.long), gather_inputs=False
+            )
+            raw_output = self._forward_one_batch(block, x, batch_others, eager=eager)
+            if c == 0 and self._get_output_dict(raw_output, block):
+                main.synchronize()
+                return None  # extra outputs for the next block: the general path collects them
+            output = self._normalize_output(raw_output, block)
+            done = torch.cuda.Event()
+            done.record(main)
+            d2h_stream.wait_event(done)
+            with torch.cuda.stream(d2h_stream):
+                for piece in self.split_outputs(output):
+                    src = inputs[len(outputs)]
+                    if compress and piece.dtype == torch.float32 and src.dtype in (torch.bfloat16, torch.float16):
+                        # a trained block can hand back fp32 hidden states for bf16 inputs (the reference chain stays
+                        # bf16); keep the pool in the input's dtype so it packs to int8 instead of a 4x larger fp32
+                        # pinned pool (on a large MoE the host ran out of memory at the second block)
+                        if not getattr(self, "_warned_fp32_pool", False):
+                            self._warned_fp32_pool = True
+                            logger.info("pipelined collection: fp32 block outputs stored as %s (int8 pool)", src.dtype)
+                        piece = piece.to(src.dtype)
+                    pack = compress and packable(piece)
+                    if (
+                        in_place
+                        and (src.device.type == "cpu" or isinstance(src, PackedActivation))  # GPU-held int8 slots too
+                        and src.shape == piece.shape
+                        and src.dtype == piece.dtype
+                        and isinstance(src, PackedActivation) == pack
+                    ):
+                        dst = src
+                    else:
+                        if arena is None or not arena.fits(piece) or isinstance(arena, PackedArena) != pack:
+                            if compress and not pack and os.environ.get("AR_BAP_MEMLOG"):
+                                f32 = [
+                                    nm
+                                    for nm, t in list(block.named_parameters()) + list(block.named_buffers())
+                                    if t.dtype == torch.float32
+                                ]
+                                logger.info(
+                                    "[memlog] pipelined pool not packed: %s %s; fp32 in block (%d): %s; input dtype %s",
+                                    piece.dtype,
+                                    tuple(piece.shape),
+                                    len(f32),
+                                    f32[:10],
+                                    inputs[0].dtype,
+                                )
+                            arena = (PackedArena if pack else _PinnedArena)(piece, n - len(outputs))
+                            if any(tuple(inputs[i].shape) != tuple(piece.shape) for i in range(len(outputs), n)):
+                                # rows of different lengths (dynamic calibration): one arena carves every
+                                # remaining output out of shared chunks, sized from the inputs' shapes
+                                # (a block's output has its input's shape); per shape it would take a chunk each
+                                arena.remaining_bytes = sum(
+                                    arena.bytes_for(tuple(inputs[i].shape[:-1]) + tuple(piece.shape[-1:]))
+                                    for i in range(len(outputs), n)
+                                )
+                        dst = arena.take(piece.shape)
+                    dst.copy_(piece, non_blocking=True)
+                    piece.record_stream(d2h_stream)
+                    outputs.append(dst)
+            del raw_output, output, x
+        main.synchronize()
+        d2h_stream.synchronize()
+        if len(outputs) != n:
+            raise RuntimeError(f"pipelined collection produced {len(outputs)} outputs for {n} samples")
+        if compress:
+            PLACEMENT.report()
+        return outputs
+
+    def forward_batch(self, block, hidden_states, inputs, input_others, indices, cache_device=None):
+        """Forward one batch whose hidden states are already gathered on the device.
+
+        ``hidden_states`` are the samples ``indices`` of the list pool ``inputs`` (e.g. staged by
+        a prefetcher); the kwargs are selected from ``input_others`` as in :meth:`forward`.
+        """
+        if not isinstance(indices, torch.Tensor):
+            indices = torch.tensor(indices, dtype=torch.long)
+        _, batch_others = self._select_batch(inputs, input_others, indices, gather_inputs=False)
+        raw_output = self._forward_one_batch(block, hidden_states, batch_others)
+        if self.parallel_execution is not None and self.parallel_execution.is_tp:
+            raw_output = self.parallel_execution.replicated(raw_output)
+        output = self._normalize_output(raw_output, block)
+        return output if cache_device is None else output.to(cache_device)
 
     # ── Input selection ──────────────────────────────────────────────────────
 
@@ -476,8 +763,27 @@ class BlockForwardRunner:
                 output_dict[key] = output[idx]
         return output_dict or None
 
-    def _select_batch(self, inputs, input_others, indices):
-        """Select a subset of inputs by indices."""
+    def _pick_shared(self, val, indices):
+        """Value of a shared cache key (e.g. rotary cos/sin) for the samples ``indices``.
+
+        A shared key is captured once, then stored once per calibration batch.  Normally
+        every entry is the same, and the first is used.  With calibration batches padded
+        only to their own longest row the entries differ in sequence length; a forward
+        chunk then holds samples of one length (``LengthGroupedIndexSampler``), so the
+        entry of the calibration batch its first sample came from fits it.
+        """
+        if not isinstance(val, list):
+            return val
+        if len(val) == 1:
+            return val[0]
+        if _shared_entries_differ(val):
+            b = int(indices[0]) // max(1, int(self.batch_size))
+            return val[b] if b < len(val) else val[-1]
+        idx = int(indices[0]) if len(indices) == 1 else 0
+        return val[idx] if idx < len(val) else val[0]
+
+    def _select_batch(self, inputs, input_others, indices, gather_inputs: bool = True):
+        """Select a subset of inputs by indices (``gather_inputs=False``: only the kwargs)."""
         batch_dim = self.batch_dim
         shared_cache_keys = self.shared_cache_keys
         # Host ints, resolved once. ``indices`` rides on the inputs' device, so a
@@ -486,11 +792,17 @@ class BlockForwardRunner:
         # consumers (index_select on the inputs) keep the original tensor.
         idx_list = indices.tolist() if isinstance(indices, torch.Tensor) else list(indices)
 
-        if isinstance(inputs, dict):
+        if not gather_inputs:
+            selected_inputs = None
+        elif isinstance(inputs, dict):
             selected_inputs = {}
             for key, val in inputs.items():
                 if key in shared_cache_keys:
-                    if isinstance(val, list) and len(val) == 1:
+                    if isinstance(val, list) and len(val) > 1 and _shared_entries_differ(val):
+                        # Calibration batches padded only to their own longest row: the
+                        # entry of the batch the drawn samples came from fits them.
+                        selected_inputs[key] = self._pick_shared(val, idx_list)
+                    elif isinstance(val, list) and len(val) == 1:
                         selected_inputs[key] = val[0]
                     elif isinstance(val, list) and len(val) > 1:
                         idx = idx_list[0] if len(idx_list) == 1 else 0
@@ -555,6 +867,9 @@ class BlockForwardRunner:
                     selected_others[key] = self.shared_cache_selector(
                         val, idx_list, self._count_samples(inputs), batch_dim
                     )
+                elif isinstance(val, list) and len(val) > 1 and _shared_entries_differ(val):
+                    # Calibration batches padded only to their own longest row (see _pick_shared).
+                    selected_others[key] = self._pick_shared(val, idx_list)
                 elif isinstance(val, list) and len(val) == 1:
                     selected_others[key] = val[0]
                 elif isinstance(val, list) and len(val) > 1 and inputs is not None and len(indices) >= 1:

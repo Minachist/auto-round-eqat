@@ -309,6 +309,18 @@ def build_quantize_parser(*, prog: str = "auto_round quantize") -> argparse.Argu
         "--low_gpu_mem_usage", action="store_true", help="Enable memory-efficient mode by offloading features to CPU."
     )
     rt.add_argument(
+        "--pool_int8",
+        action="store_true",
+        help="Keep the block-wise calibration pools (block inputs, reference outputs) as int8 with a bf16 scale per "
+        "32 values: about half the host memory, values change by ~1%% (AR_POOL_COMPRESS=int8).",
+    )
+    rt.add_argument(
+        "--pool_dir",
+        default=None,
+        type=str,
+        help="Keep the calibration pools in files in this directory instead of host memory (AR_POOL_DIR).",
+    )
+    rt.add_argument(
         "--calibration_data_device",
         default="auto",
         type=str,
@@ -457,6 +469,12 @@ def build_quantize_parser(*, prog: str = "auto_round quantize") -> argparse.Argu
     mllm.add_argument("--mllm", action="store_true", help="Deprecated compatibility flag for multimodal mode.")
     mllm.add_argument(
         "--quant_nontext_module", action="store_true", help="Quantize non-text modules such as vision or audio towers."
+    )
+    mllm.add_argument(
+        "--text_only",
+        action="store_true",
+        help="Quantize a multimodal checkpoint as a language model: text calibration (e.g. a .npy of token ids), "
+        "the non-text towers left as they are.",
     )
     mllm.add_argument(
         "--extra_data_dir", default=None, type=str, help="Directory containing multimodal calibration assets."

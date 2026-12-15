@@ -30,6 +30,7 @@ from auto_round.algorithms.registry import register_quantizer
 from auto_round.compressors.utils import (
     BestParamsSlot,
     IndexSampler,
+    calibration_sample_lengths,
     collect_best_params,
 )
 from auto_round.logger import logger
@@ -89,6 +90,16 @@ def _tune_phase_line(phases: dict, iters: int) -> str:
     return line
 
 
+from auto_round.parallel.distributed import (
+    NOOP_GRADIENT_SYNC,
+    GradientSynchronizer,
+    all_reduce_values,
+    global_sample_count,
+    is_data_parallel,
+    loss_scale_for_shard,
+    make_length_grouped_sampler,
+    make_rank_index_sampler,
+)
 from auto_round.utils import (
     htcore,
     is_hpex_available,
@@ -552,13 +563,21 @@ class SignRoundQuantizer(LFQMixin, BaseQuantizer):
         total_loss = 0
         batch_size = self.calibration_context.batch_size
         global_batch_size = batch_size * self.gradient_accumulate_steps
-        global_batch_size = min(nsamples, global_batch_size)
+        # Under data parallel `nsamples` counts only this rank's shard of the
+        # calibration set, so the global batch must be clamped against the total
+        # across ranks -- otherwise ranks could derive different batch sizes and
+        # the collectives below would mismatch.
+        global_batch_size = min(global_sample_count(nsamples, device), global_batch_size)
         # Compute num_elm once before the loop (used to normalise the accumulated loss).
         # We assume the block input and output shape is same
         if self.gradient_accumulate_steps != 1 and not valid_token_mask:
-            whole_indices = torch.arange(global_batch_size)
             if isinstance(active_inputs, list):  # dict for diffusion, tricky setting, not sure whether it's correct
-                num_elm = sum(active_inputs[i.item()].numel() for i in whole_indices)
+                # Every cached sample has the same shape, so probing the first
+                # `probe` local entries and scaling up to the global batch gives
+                # the value a single-GPU run computes over all of them.
+                probe = min(global_batch_size, nsamples)
+                if probe > 0:
+                    num_elm = sum(active_inputs[i].numel() for i in range(probe)) * global_batch_size // probe
 
         block, sync_gradients = self.parallel.prepare_gradients(self, block)
         staged_selection_indices = list(range(global_batch_size)) if teq_mode == "staged_refine" else None
@@ -579,6 +598,19 @@ class SignRoundQuantizer(LFQMixin, BaseQuantizer):
                 and self._is_text_decoder_block(block_ctx.block_name)
             ),
         )
+
+        # Calibration batches padded only to their own longest row cache samples of
+        # different lengths; then every forward chunk is drawn from one length.
+        sample_lengths = calibration_sample_lengths(active_inputs, self.calibration_context.batch_dim or 0)
+        variable_lengths = sample_lengths is not None and len(set(sample_lengths)) > 1
+        if variable_lengths:
+            tuning_session.sampler = make_length_grouped_sampler(sample_lengths, global_batch_size, batch_size)
+        # torchrun data parallel (auto_round/parallel/distributed.py): every rank draws its
+        # share of each global batch from its own shard; with `mean` reduction the loss is
+        # weighted by that share so the gradient SUM over ranks is the single-GPU gradient.
+        distributed = is_data_parallel()
+        local_batch_size = getattr(tuning_session.sampler, "batch_size", global_batch_size)
+        loss_scale = loss_scale_for_shard(local_batch_size, global_batch_size, mse_reduction) if distributed else 1.0
 
         # LFQ with lfq_num_blocks > 1: a non-final KD block's output must pass
         # through the remaining (FP) blocks before reaching the final norm/lm_head.
@@ -709,6 +741,7 @@ class SignRoundQuantizer(LFQMixin, BaseQuantizer):
                     for n, m in block.named_modules():
                         m.cur_iter = i
                 total_loss = 0
+                local_loss_sum = 0.0
                 _perf.start("sampler")
                 global_indices = (
                     staged_selection_indices
@@ -717,6 +750,8 @@ class SignRoundQuantizer(LFQMixin, BaseQuantizer):
                 )
                 if valid_token_mask:
                     num_elm = self._get_non_zero_cnt(valid_token_mask, global_indices)
+                elif variable_lengths and self.gradient_accumulate_steps != 1:
+                    num_elm = sum(active_inputs[i].numel() for i in global_indices)
                 _perf.stop("sampler")
 
                 # Per-block loss schedule (constant across batches/iters):
@@ -773,8 +808,15 @@ class SignRoundQuantizer(LFQMixin, BaseQuantizer):
                         # on (loss_device, which card-0-risk relocation may move off
                         # the primary), not on the primary unconditionally
                         loss = self._get_loss(pred_output, ref_output, indices, mse_loss, loss_device, valid_token_mask)
+                    if loss_scale != 1.0:
+                        # `mean` reduction under data parallel only: weight this rank by its
+                        # share of the global batch so the SUM all-reduce of the gradients
+                        # reconstructs the mean over all of it.
+                        loss = loss * loss_scale
+                    loss_value = loss.item()
                     num_elm = 1 if num_elm <= 0 else num_elm
-                    total_loss += loss.item() / num_elm
+                    total_loss += loss_value / num_elm
+                    local_loss_sum += loss_value
                     _perf.stop("s_loss")
                     _perf.start("s_bwd")
 
@@ -789,7 +831,18 @@ class SignRoundQuantizer(LFQMixin, BaseQuantizer):
                         # clear memory to avoid OOM due to memory fragmentation
                         clear_memory_if_reached_threshold(threshold=0.8, device_list=device_manager.device_list)
 
-                total_loss = self.parallel.reduce_loss(total_loss, num_elm)
+                if distributed:
+                    # torchrun data parallel: reduce the loss (and, when the mask makes it
+                    # rank-dependent, its normaliser) so every rank scores the same global
+                    # batch and therefore agrees on best_loss / best_iter / the early stop.
+                    if valid_token_mask:
+                        local_loss_sum, reduced_num_elm = all_reduce_values([local_loss_sum, float(num_elm)], device)
+                        num_elm = max(1, round(reduced_num_elm))
+                    else:
+                        local_loss_sum = all_reduce_values([local_loss_sum], device)[0]
+                    total_loss = local_loss_sum / num_elm
+                else:
+                    total_loss = self.parallel.reduce_loss(total_loss, num_elm)
                 if teq_mode is not None and i < baseline_iters:
                     for param in teq_params:
                         param.grad = None
@@ -1135,21 +1188,33 @@ class SignRoundQuantizer(LFQMixin, BaseQuantizer):
         mse_sum_loss = torch.nn.MSELoss(reduction="sum").to(device)
         batch_size = 1  # Force to low gpu
         global_batch_size = gradient_accumulate_steps
-        global_batch_size = min(nsamples, global_batch_size)
-        # Compute num_elm once before the loop.
+        # `nsamples` is this rank's shard under data parallel; clamp against the
+        # global count so every rank derives the same global batch.
+        global_batch_size = min(global_sample_count(nsamples, device), global_batch_size)
+        # Compute num_elm once before the loop.  Probing the first `probe` local
+        # entries and scaling to the global batch reproduces the single-GPU value.
         if gradient_accumulate_steps != 1:
-            whole_indices = list(range(global_batch_size))
+            probe = min(global_batch_size, nsamples)
+            whole_indices = list(range(probe))
             if valid_token_mask:
                 num_elm = self._get_non_zero_cnt(valid_token_mask, whole_indices)
             elif q_inputs is not None:
                 num_elm = self._count_layer_input_elements(q_inputs, whole_indices)
             else:
                 num_elm = self._count_layer_input_elements(fp_inputs, whole_indices)
+            if probe > 0:
+                num_elm = num_elm * global_batch_size // probe
 
-        index_sampler = IndexSampler(nsamples, global_batch_size)
+        index_sampler, local_batch_size = make_rank_index_sampler(nsamples, global_batch_size)
+        distributed = is_data_parallel()
+        loss_scale = loss_scale_for_shard(local_batch_size, global_batch_size, mse_reduction) if distributed else 1.0
+        sync_gradients = (
+            GradientSynchronizer(round_params + minmax_params, device) if distributed else NOOP_GRADIENT_SYNC
+        )
 
         for i in range(self.iters):
             total_loss = 0
+            local_loss_sum = 0.0
             global_indices = index_sampler.next_batch()
 
             for batch_start in range(0, len(global_indices), batch_size):
@@ -1212,8 +1277,12 @@ class SignRoundQuantizer(LFQMixin, BaseQuantizer):
                                 current_output.to(torch.float32),  # mul 1.0 will copy the output
                             )
 
+                    if loss_scale != 1.0:
+                        loss = loss * loss_scale
+                    loss_value = loss.item()
                     num_elm = 1 if num_elm <= 0 else num_elm
-                    total_loss += loss.item() / num_elm
+                    total_loss += loss_value / num_elm
+                    local_loss_sum += loss_value
 
                     self._scale_loss_and_backward(scaler, loss)
                 else:
@@ -1250,8 +1319,10 @@ class SignRoundQuantizer(LFQMixin, BaseQuantizer):
                                 )
                             else:
                                 loss = mse_sum_loss(chunk_q.to(torch.float32), chunk_ref.to(torch.float32))
-                            loss = loss / sum_denom
-                            total_loss += loss.item() / num_elm
+                            loss = loss / sum_denom * loss_scale
+                            loss_value = loss.item()
+                            total_loss += loss_value / num_elm
+                            local_loss_sum += loss_value
                             self._scale_loss_and_backward(scaler, loss)
                         else:
                             for b0, b1 in block_bounds:
@@ -1269,9 +1340,14 @@ class SignRoundQuantizer(LFQMixin, BaseQuantizer):
                                     )
                                 else:
                                     loss = mse_sum_loss(chunk_q_block.to(torch.float32), ref_block.to(torch.float32))
-                                loss = loss / sum_denom
-                                total_loss += loss.item() / num_elm
+                                loss = loss / sum_denom * loss_scale
+                                loss_value = loss.item()
+                                total_loss += loss_value / num_elm
+                                local_loss_sum += loss_value
                                 self._scale_loss_and_backward(scaler, loss)
+            if distributed:
+                local_loss_sum = all_reduce_values([local_loss_sum], device)[0]
+                total_loss = local_loss_sum / num_elm
             if i == 0:
                 init_loss = total_loss
             current_lr = optimizer.param_groups[0]["lr"]
@@ -1296,6 +1372,7 @@ class SignRoundQuantizer(LFQMixin, BaseQuantizer):
             if not self.not_use_best_mse:
                 if 0 < self.dynamic_max_gap <= i - last_best_iter:
                     break
+            sync_gradients()
             self._step(scaler, optimizer, lr_schedule)
 
         last_loss = total_loss

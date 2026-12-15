@@ -152,6 +152,7 @@ def sync_shared_config_from(source_config: Any, target_configs: list[Any]) -> No
 _ENTRY_KWARG_OWNERS = {
     "model_free": "route",
     "disable_model_free": "route",
+    "text_only": "route",
     "scale_dtype": "compressor",
     "ignore_layers": "compressor",
     "quant_lm_head": "compressor",
