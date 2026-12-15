@@ -1,5 +1,10 @@
 # Security Policy
-Intel is committed to rapidly addressing security vulnerabilities affecting our customers and providing clear guidance on the solution, impact, severity and mitigation. 
 
-## Reporting a Vulnerability
-Please report any security vulnerabilities in this project utilizing the guidelines [here](https://www.intel.com/content/www/us/en/security-center/vulnerability-handling-guidelines.html).
+## Reporting a vulnerability
+
+Do not report a vulnerability in a public issue. Use GitHub's private vulnerability reporting: on the
+**Security** tab of this repository, click **Report a vulnerability**.
+
+This repository is a fork of [AutoRound](https://github.com/intel/auto-round). If the vulnerability is also in
+AutoRound, report it to Intel as the [AutoRound security policy](https://github.com/intel/auto-round/blob/main/SECURITY.md)
+says.

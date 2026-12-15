@@ -1,12 +1,14 @@
 name: Bug Report
-description: Report a bug or issue with AutoRound
+description: Report a bug in this fork
 title: "[Bug]: "
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thank you for taking the time to report a bug! Please fill out the following sections to help us understand and fix the issue.
+        Use this form for problems in the parts that this fork adds: Block-AP, `auto_round refine`,
+        `auto_round eval --kld_dataset`, torchrun runs and `--ct_finalize`. If the problem is also in AutoRound
+        itself, report it to AutoRound.
   
   - type: textarea
     id: problem-description
@@ -36,10 +38,11 @@ body:
       label: Environment Information
       description: Please provide information about your environment
       placeholder: |
-        - OS: [e.g. Ubuntu 22.04]
-        - Python version: [e.g. 3.11]
-        - AutoRound version: [e.g. 0.9.5]
-        - Hardware: [e.g. CPU/GPU model]
+        - OS: [e.g. Ubuntu 24.04]
+        - Python version: [e.g. 3.12]
+        - Commit of this fork: [e.g. befe1747]
+        - torch, transformers and compressed-tensors versions:
+        - GPUs: [e.g. 2x A100 80GB]
     validations:
       required: false
   

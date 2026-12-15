@@ -1,8 +1,8 @@
-blank_issues_enabled: false
+blank_issues_enabled: true
 contact_links:
-  - name: Documentation
+  - name: AutoRound issues
+    url: https://github.com/intel/auto-round/issues
+    about: Report problems in AutoRound itself (not in the parts that this fork adds) to AutoRound.
+  - name: AutoRound documentation
     url: https://github.com/intel/auto-round/blob/main/docs/step_by_step.md
-    about: Please check the documentation for usage instructions
-  - name: Community Discussion
-    url: https://github.com/intel/auto-round/discussions
-    about: Ask questions and discuss with the community
+    about: The usage of AutoRound's other features.
