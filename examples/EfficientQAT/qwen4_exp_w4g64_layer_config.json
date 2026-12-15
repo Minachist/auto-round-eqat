@@ -1,0 +1,106 @@
+{
+ "mlp.experts.": {
+  "bits": 4,
+  "group_size": 64,
+  "sym": true
+ },
+ "linear_attn.in_proj_qkv": {
+  "bits": 6,
+  "group_size": 64,
+  "sym": true
+ },
+ "linear_attn.in_proj_z": {
+  "bits": 6,
+  "group_size": 64,
+  "sym": true
+ },
+ "linear_attn.out_proj": {
+  "bits": 6,
+  "group_size": 64,
+  "sym": true
+ },
+ "self_attn.q_proj": {
+  "bits": 6,
+  "group_size": 64,
+  "sym": true
+ },
+ "self_attn.k_proj": {
+  "bits": 6,
+  "group_size": 64,
+  "sym": true
+ },
+ "self_attn.v_proj": {
+  "bits": 6,
+  "group_size": 64,
+  "sym": true
+ },
+ "self_attn.o_proj": {
+  "bits": 6,
+  "group_size": 64,
+  "sym": true
+ },
+ "mlp.shared_expert.gate_proj": {
+  "bits": 6,
+  "group_size": 64,
+  "sym": true
+ },
+ "mlp.shared_expert.up_proj": {
+  "bits": 6,
+  "group_size": 64,
+  "sym": true
+ },
+ "mlp.shared_expert.down_proj": {
+  "bits": 6,
+  "group_size": 64,
+  "sym": true
+ },
+ "input_mix_weight_down": {
+  "bits": 8,
+  "group_size": 64,
+  "sym": true
+ },
+ "input_mix_weight_up": {
+  "bits": 8,
+  "group_size": 64,
+  "sym": true
+ },
+ "self_attn.indexer.index_qk_proj": {
+  "bits": 8,
+  "group_size": 128,
+  "sym": true
+ },
+ "ple.key_proj": {
+  "bits": 8,
+  "group_size": 128,
+  "sym": true
+ },
+ "ple.value_proj": {
+  "bits": 8,
+  "group_size": 128,
+  "sym": true
+ },
+ "visual": {
+  "bits": 16
+ },
+ "embed_tokens": {
+  "bits": 16
+ },
+ "lm_head": {
+  "bits": 16
+ },
+ "linear_attn.in_proj_a": {
+  "bits": 16
+ },
+ "linear_attn.in_proj_b": {
+  "bits": 16
+ },
+ "block_inject_weight": {
+  "bits": 16
+ },
+ "shared_expert_gate": {
+  "bits": 16
+ },
+ "mtp.": {
+  "bits": 16
+ }
+}

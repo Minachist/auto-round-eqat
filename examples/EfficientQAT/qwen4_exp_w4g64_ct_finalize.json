@@ -1,0 +1,45 @@
+{
+ "prune_empty": true,
+ "rtn": {
+  "lm_head": {
+   "bits": 8,
+   "group_size": 128
+  }
+ },
+ "splice": {
+  "ngram": [
+   "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_"
+  ],
+  "mtp": [
+   "mtp."
+  ]
+ },
+ "copy_files": [
+  "generation_config.json",
+  "tokenizer_config.json",
+  "tiktoken.model",
+  "tokenization_qwen4.py",
+  "encoding_qwen4.py",
+  "processing_qwen4.py",
+  "qwen4_detector.py",
+  "preprocessor_config.json",
+  "processor_config.json",
+  "video_preprocessor_config.json",
+  "configuration.json",
+  "LICENSE",
+  "README-tokenizer.md"
+ ],
+ "copy_dirs": [
+  "tokenizer-compat"
+ ],
+ "remove_stray": [
+  "tokenizer.json",
+  "vocab.json",
+  "merges.txt",
+  "chat_template.jinja",
+  "chat_template.json",
+  "special_tokens_map.json",
+  "added_tokens.json"
+ ],
+ "restore_config": true
+}

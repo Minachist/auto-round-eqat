@@ -1,0 +1,211 @@
+# EfficientQAT on AutoRound
+
+This fork adds [EfficientQAT](https://arxiv.org/abs/2407.11062) (Chen et al., 2024) to AutoRound. EfficientQAT
+quantizes a model in two stages:
+
+1. **Block-AP** (block-wise training of all parameters). Block by block, the full-precision weights of the
+   quantized linears, their per-group scales and zero points, and the block's other full-precision weights
+   (norms) are trained with AdamW. The loss is the MSE between the quantized block's output and the
+   full-precision block's output. Rounding uses a straight-through estimator. This runs as the AutoRound
+   algorithm `block_ap`: `auto_round quantize --alg_configs block_ap`.
+2. **E2E-QP** (end-to-end training of the quantization parameters). The integers of every quantized linear
+   stay fixed. Only the per-group scales are trained, through the whole model. This runs as
+   `auto_round refine` on the checkpoint that stage 1 wrote.
+
+`auto_round eval --kld_dataset` measures the result: the full-vocabulary KL divergence of the quantized
+checkpoint to the BF16 model, on files of token IDs.
+
+The reference implementation is [OpenGVLab/EfficientQAT](https://github.com/OpenGVLab/EfficientQAT). This
+implementation is a new one on top of AutoRound's block pipeline. The main differences:
+
+* Stage 2 trains the scales with the KL divergence to the BF16 model (distillation), not with the
+  cross-entropy to the data.
+* Stage 1 can parameterize the weight in grid units and the scale by its logarithm (`--bap_param relative`).
+  Then the learning rates can be set automatically from the number of optimizer updates of a block.
+* Both stages run on several GPUs with `torchrun` (data parallel). MoE blocks can train their routed experts
+  with expert parallelism.
+* The fake quantization and the RMSNorms of the Qwen3.5 family have fused Triton kernels.
+* The calibration pools (block inputs and reference outputs) can be stored as int8 or in files.
+
+## Requirements
+
+* A CUDA GPU. Triton is needed for the fused kernels; without Triton the torch graphs run.
+* `compressed-tensors` for `refine` and `eval --kld_dataset`. Stage 1 must write a pack-quantized
+  compressed-tensors checkpoint: `--format llm_compressor` with integer weights.
+* Stage 1 (`block_ap`) runs on the models that AutoRound tunes block by block. Stage 2 and the KL
+  evaluation support these model types:
+  * `qwen3_5` (dense Qwen3.5-style models with hybrid linear and full attention);
+  * `qwen4_exp` (Qwen4-Exp MoE, under `torchrun`).
+
+  Other model types stop with `NotImplementedError` before a model is loaded.
+
+## Calibration data
+
+Both stages read token IDs from files. Give the file to `--dataset`:
+
+* `rows.npy`: an integer array `[N, L]`, one sample per row, for example one conversation per row with the
+  chat template applied. Pad short rows on the right.
+* `rows_len.npy` (optional, next to `rows.npy`): the real length of each row, `[N]`. With this file the
+  padding is left out of the loss (the batches carry a `loss_mask`).
+* `rows_meta.json` (optional): `[{"len": ..., "prompt_len": ..., "id": ..., "group": ...}, ...]`, one entry
+  per row. With prompt lengths, `refine --loss_positions response` and `eval --kld_dataset` use only the
+  response positions.
+* `rows.npz` (Qwen4-Exp): `input_ids` `[N, L]`, `lengths` `[N]`, and optionally `prompt_lens`,
+  `heldout` (for `refine --val_from_rows`), `ids` and `groups`.
+
+[`examples/EfficientQAT/make_token_rows.py`](../examples/EfficientQAT/make_token_rows.py) writes these files
+from a JSONL file of conversations (`{"messages": [...]}`) or texts (`{"text": ...}`).
+
+Use different rows for stage 1, stage 2 and the evaluation.
+
+## Stage 1: Block-AP
+
+```bash
+torchrun --nproc_per_node=3 -m auto_round quantize Qwen/Qwen3.5-4B \
+    --text_only --alg_configs block_ap --bits 4 --group_size 128 \
+    --dataset calib-s1.npy --nsamples 2048 --seqlen 2048 \
+    --batch_size 3 --gradient_accumulate_steps 3 \
+    --bap_param relative --bap_epochs 3 --bap_val 18 \
+    --low_gpu_mem_usage --pool_int8 --disable_torch_compile \
+    --tensor_parallel 1 --format llm_compressor --output_dir out/s1
+```
+
+* With `torchrun`, give `--tensor_parallel 1`. Otherwise AutoRound reads `WORLD_SIZE` as the number of
+  tensor-parallel ranks.
+* `--batch_size` is the number of rows per rank in one forward pass. One optimizer update uses
+  `batch_size x gradient_accumulate_steps` rows, split over the ranks.
+* `--text_only` quantizes a multimodal checkpoint as a language model. The vision tower stays as it is.
+
+The Block-AP options:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--bap_epochs` | 2 | Passes over the training rows per block. |
+| `--bap_param` | `abs` | `abs`: the weight and the scale themselves, as in the reference implementation. `relative`: the weight in units of its group's initial scale and the logarithm of the scale. |
+| `--bap_weight_lr` | `auto` with `relative` | Learning rate of the quantized weights. `auto` is `--bap_auto_lr_constant / sqrt(updates of the block)`. With `abs`: 2e-5 at 2 bits or less, else 1e-5. |
+| `--bap_quant_lr` | `auto` with `relative` | Learning rate of the scales. `auto` is a multiple of the weight learning rate, set by the format. With `abs`: 1e-4. |
+| `--bap_auto_lr_constant` | 0.084 | The constant of the automatic weight learning rate. |
+| `--bap_weight_lr_bits`, `--bap_epochs_bits` | | `BITS:VALUE[,...]`: per bit width, for a mixed `--layer_config`. A block takes the epochs of its lowest-bit linear. |
+| `--bap_zero_lr`, `--bap_zero_eps` | | Learning rate and AdamW eps of the zero points alone. |
+| `--bap_scale_init` | 1.0 | Start the scale at this factor of the min/max scale (asymmetric only). |
+| `--bap_adam_eps` | 1e-15 (`relative`), 1e-8 (`abs`) | AdamW eps. The block loss is a mean over many outputs, so the gradients are small. An eps of 1e-8 can damp the updates. |
+| `--bap_min_lr_factor` | 20 | The cosine schedules end at lr / this value. |
+| `--bap_clip_grad` | 0.3 | Maximum gradient norm (0 or less: no clipping). |
+| `--bap_train_fp` | `efficientqat` | Full-precision parameters trained next to the quantized linears: `efficientqat` (every parameter whose name contains "weight"), `norms`, or `none`. |
+| `--bap_loss`, `--bap_loss_weights` | `mse` | Block loss: `mse`, `token_rel` (per-token error relative to the reference norm), or `kl_full` (MSE weighted by a C x C matrix from a `.npy` file). |
+| `--bap_val`, `--bap_eval_every` | 0, once per epoch | Rows held out of training, and the optimizer steps between held-out evaluations. |
+| `--bap_select` | `last` | Keep the last step, or the step with the lowest held-out loss (`best`). |
+| `--bap_ema`, `--bap_trust` | 0 | EMA decay of the trained parameters; keep each weight within this many grid steps of its start. |
+| `--bap_init_from` | | Start from another pack-quantized compressed-tensors checkpoint of the same model. |
+| `--bap_fused_qdq`, `--bap_fused_norm` | on | The fused Triton kernels. |
+| `--bap_expert_parallel` | `auto` | MoE experts under `torchrun`: each rank trains a share of the experts (`auto`), or every rank trains all of them (`off`). |
+| `--bap_train_router` | off | Train the MoE router weights. |
+| `--bap_adam_state_dtype` | `fp32` | `bf16` keeps the AdamW moments of the quantized weights in bf16 (stochastic rounding). |
+
+The automatic learning rates were tuned on dense Qwen3.5-architecture models (4B and 27B) with 9 to 18 rows
+per update, 224 to 1,350 updates per block, and group size 128. Block-AP writes a warning when a run is outside these values.
+
+## Stage 2: E2E-QP
+
+```bash
+torchrun --nproc_per_node=3 -m auto_round refine out/s1 \
+    --teacher_model Qwen/Qwen3.5-4B --dataset calib-s2.npy --nsamples 2048 \
+    --accum 8 --epochs 5 --max_steps 1020 --output_dir out/s2
+```
+
+The input is the directory that stage 1 wrote (or the checkpoint directory in it). The output is a copy of the
+checkpoint with the trained scales. `--output_dir` must not exist. The run also writes
+`e2e_qp_result.json`: the learning rates and their sources, the steps, and the held-out KL.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--nsamples`, `--val_samples` | 128, 16 (Qwen4-Exp: 30) | Rows used, and rows held out of training. |
+| `--epochs`, `--max_steps` | 4 (Qwen4-Exp: 1) | Passes over the training rows; stop after this many updates. |
+| `--accum` | 8 (Qwen4-Exp: 9) | Rows per optimizer update, split over the ranks. |
+| `--lr` | `auto` | Learning rate of the scales. `auto` takes the lr of each bit width from a table. |
+| `--lr_bits` | | `BITS:LR[,...]`: the lr of these bit widths. |
+| `--mode` | `log` | Train the logarithm of the scale (`log`) or the scale itself (`abs`, lr 1e-5). |
+| `--adam_eps`, `--clip_grad`, `--min_lr_factor` | 1e-8, 1.0, 20 | AdamW eps, maximum gradient norm, and the end of the cosine schedule. |
+| `--select` | `last` | Keep the last update's scales, or those with the lowest held-out KL (`best`). |
+| `--loss_positions` | `all` (Qwen4-Exp: `response`) | The positions in the KL. `response` needs prompt lengths. |
+| `--teacher` | `ram` | Where the teacher's hidden states come from: computed once and kept in host memory (`ram`, one GPU), the BF16 model on each GPU (`online`), or its layers streamed from host memory (`stream`). |
+| `--teacher_cache` | | A directory for an int8 cache of the teacher's states. Later runs on the same rows and model use it again. |
+| `--student_from_ct`, `--embed_on_host`, `--ckpt_layers` | | Build the student from the checkpoint alone; keep its embeddings in host memory; recompute the activations of the first N layers (`all` by default) in the backward pass. |
+
+The lr table of `--lr auto` (`--mode log`) is W2 2.56e-3, W3 7.52e-4, W4 2.21e-4, W5 6.51e-5 and
+W6 1.92e-5 (a factor of 3.40 per bit). The values come from lr sweeps on Qwen3.5 dense models (0.8B to 27B)
+with group size 128. Other bit widths need `--lr_bits`.
+
+## Evaluation
+
+```bash
+python -m auto_round eval out/s2 --ref_model Qwen/Qwen3.5-4B \
+    --kld_dataset val=eval-val.npy test=eval-test.npy --kld_output out/eval-s2.json
+```
+
+The reference model runs first and keeps the hidden states that its head reads. Then the quantized checkpoint
+replaces it, so the two models are never in memory together. `--kld_cache DIR` keeps the reference states for
+later runs. For each dataset the report gives the mean KL per token and per row, quantiles, top-1 agreement and
+the NLL of both models. Use `--device_map` to put a large dense model on several GPUs. Qwen4-Exp runs under
+`torchrun`.
+
+## Memory
+
+AutoRound does not choose the memory placement. Set it with these options. A run that does not fit stops
+with an out-of-memory error.
+
+* Stage 1: `--low_gpu_mem_usage` keeps the block inputs in host memory. `--pool_int8` stores the
+  calibration pools as int8 with one bf16 scale per 32 values (about half the host memory; the values change
+  by about 1%). `--pool_dir DIR` keeps the pools in files in `DIR` instead of host memory. This writes the
+  pools for every block, so use it only when host memory is too small. `AR_DISK_STREAM_MODEL=1` reads the
+  blocks from the checkpoint one at a time.
+* Stage 2: `--teacher`, `--teacher_cache`, `--student_from_ct`, `--embed_on_host` and `--ckpt_layers`.
+
+## Environment variables
+
+| Variable | Meaning |
+|---|---|
+| `AR_POOL_COMPRESS=int8`, `AR_POOL_DIR`, `AR_POOL_GROUP` | The same as `--pool_int8` and `--pool_dir`; `AR_POOL_GROUP` sets the values per scale of the int8 pools (8, 16, 32, 64 or 128). |
+| `AR_FAST_COLLECT=0` | Disable the pipelined collection of block outputs. |
+| `AR_COLLECT_BATCH` | Rows per forward pass of the collection (default: `--batch_size`). |
+| `AR_BAP_DDP_MICRO` | Block-AP's data parallel: the most rows of a rank's share of a step that go through one forward and backward pass (default: the whole share). |
+| `AR_BAP_COMM_DTYPE` | `fp32` (default) or `bf16` for Block-AP's gradient all-reduce. |
+| `AR_DDP_DISABLE=1` | Run single-process under `torchrun`. |
+| `AR_DDP_OMP_THREADS` | Intra-op threads per rank (`0` keeps the launcher's value). |
+| `AR_QWEN4_NGRAM_TABLE` | Qwen4-Exp: a directory with a flat copy of the PLE n-gram table. The rows are read from it as needed. Write it with `python -m auto_round.modeling.qwen4_exp_ngram build <model> <dir>`. |
+| `AR_IMMEDIATE_PACK_OUTSIDE=1` | Keep immediate packing when every quantized layer outside the blocks comes before the first block (for example Qwen4-Exp's hyper-connection layers). |
+| `USE_HUB_KERNELS=0` | (transformers) Use the layers of transformers instead of kernels from the Hub. Stage 2 loads its models with `use_kernels=False` in all cases. |
+
+## Multi-GPU runs
+
+Start both stages with `torchrun --nproc_per_node=<GPUs>`. Each rank holds a share of the calibration rows,
+and rank 0 writes the checkpoint. With MoE expert parallelism (Block-AP on MoE blocks, and `refine` on
+Qwen4-Exp), the rows of a step and `--bap_val` must be multiples of the number of ranks. `AR_RESUME_DIR` is
+not supported with data parallel.
+
+NCCL can sum the gradients in a different order from one run to the next, so two runs on several GPUs are not
+bit-identical. Compare results with the run-to-run spread, not bit for bit.
+
+## Qwen4-Exp (MoE)
+
+[`examples/EfficientQAT/qwen4_exp_w4g64.sh`](../examples/EfficientQAT/qwen4_exp_w4g64.sh) is a full run for
+Qwen4-35B-A3B on three 24 GB GPUs:
+
+* `AR_DISK_STREAM_MODEL=1` and `AR_QWEN4_NGRAM_TABLE` keep the host memory down.
+* `--layer_config` sets a mixed allocation: routed experts W4 g64, other linears W6 or W8, and some layers
+  BF16. A user's `--layer_config` entry takes precedence over the layers that the architecture leaves in full
+  precision by default.
+* `--ct_finalize` finishes the checkpoint after it is written: RTN of `lm_head`, the PLE n-gram shards and
+  the MTP weights copied from the original model, and the tokenizer files.
+* `refine` reads a `.npz` and keeps the held-out rows that it marks (`--val_from_rows`).
+
+## Citation
+
+```bibtex
+@article{chen2024efficientqat,
+  title   = {EfficientQAT: Efficient Quantization-Aware Training for Large Language Models},
+  author  = {Chen, Mengzhao and Shao, Wenqi and Xu, Peng and Wang, Jiahao and Gao, Peng and Zhang, Kaipeng and Luo, Ping},
+  journal = {arXiv preprint arXiv:2407.11062},
+  year    = {2024}
+}
+```
