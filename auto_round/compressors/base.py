@@ -2149,6 +2149,9 @@ class BaseOrchestrator:
             inplace (bool, optional): Whether to modify the model in place. Defaults to True.
             max_shard_size (int or str, optional): Maximum size of each safetensors shard. Defaults to 5GB.
             **kwargs: Additional keyword arguments specific to the export format.
+                ``ct_finalize`` (dict): for the llm_compressor format, finish the written
+                checkpoint (RTN embed/lm_head, MTP, splice, config_groups, ...); see
+                ``auto_round.export.formats.compressed_tensors.finalize``.
 
         Returns:
             object: The compressed model object.
@@ -2175,6 +2178,7 @@ class BaseOrchestrator:
                     )
                 finally:
                     self.model_context.model = original
+        ct_finalize = kwargs.pop("ct_finalize", None)
         if max_shard_size is not None:
             self.max_shard_size = max_shard_size
         self.output_dir = output_dir
@@ -2278,6 +2282,14 @@ class BaseOrchestrator:
                 **kwargs,
             )
             folders.append(save_folder)
+            if ct_finalize is not None and getattr(output_format, "format_name", None) == "llm_compressor":
+                from auto_round.export.common.serialization import _resolve_model_source_dir
+                from auto_round.export.formats.compressed_tensors.finalize import finalize_checkpoint
+
+                source_dir = getattr(self.model_context, "disk_stream_model_dir", None) or _resolve_model_source_dir(
+                    self.model_context.model
+                )
+                finalize_checkpoint(save_folder, source_dir=source_dir, **dict(ct_finalize))
 
         # Release the other ranks, which are parked in the early return above (data parallel only: under native TP
         # the other ranks never come here; they wait in synchronized_export, and a barrier on rank 0 alone would

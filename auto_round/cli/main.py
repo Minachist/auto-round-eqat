@@ -645,10 +645,21 @@ def tune(args):
         ),
     )
 
+    ct_finalize = None
+    if getattr(args, "ct_finalize", None):
+        import json
+
+        text = args.ct_finalize.strip()
+        if text.startswith("{"):
+            ct_finalize = json.loads(text)
+        else:
+            with open(text) as f:
+                ct_finalize = json.load(f)
     model, folders = autoround.quantize_and_save(  # pylint: disable=no-member
         args.output_dir,
         format=getattr(args, "_api_format", args.format),
         max_shard_size=args.max_shard_size,
+        **({"ct_finalize": ct_finalize} if ct_finalize is not None else {}),
     )
     evaluation_context = nullcontext(True)
     parallel_config = getattr(autoround, "parallel_config", None)

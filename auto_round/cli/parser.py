@@ -276,6 +276,15 @@ def build_quantize_parser(*, prog: str = "auto_round quantize") -> argparse.Argu
     rt.add_argument(
         "--max_shard_size", default=None, type=str, help="Maximum size of each safetensors shard. Defaults to 5GB."
     )
+    rt.add_argument(
+        "--ct_finalize",
+        default=None,
+        type=str,
+        metavar="JSON",
+        help="With --format llm_compressor: finish the written checkpoint with these steps (a JSON file or inline "
+        "JSON; auto_round.export.formats.compressed_tensors.finalize), e.g. RTN of lm_head, tensors spliced from the "
+        "original model, files copied.",
+    )
     # TODO wenhuach need to add choice or verify the correctness
     rt.add_argument(
         *ALGORITHM_FLAGS,
