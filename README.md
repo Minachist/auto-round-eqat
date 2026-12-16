@@ -26,6 +26,20 @@ pip install -e .
 pip install compressed-tensors
 ```
 
+For Qwen4-MoE models (`qwen4_moe`, for example Qwen4-35B-A3B), also install these packages:
+
+```bash
+pip install tiktoken flash-linear-attention causal-conv1d
+```
+
+* `tiktoken`: the tokenizer of the model needs it. Without it, the tokenizer does not load and the run stops.
+* `flash-linear-attention` and `causal-conv1d`: the kernels of the linear attention layers. Without them,
+  transformers uses a slow PyTorch path.
+* PyPI has no wheel of `causal-conv1d` for every PyTorch and CUDA version. If pip builds it, the CUDA
+  toolkit (`nvcc`) must be installed. The build can take more than 10 minutes.
+
+Give the model as it is published: its model type must be `qwen4_moe`.
+
 ## Usage
 
 Read [docs/efficientqat.md](docs/efficientqat.md). The scripts in [examples/EfficientQAT](examples/EfficientQAT)

@@ -30,6 +30,8 @@ implementation is a new one on top of AutoRound's block pipeline. The main diffe
 ## Requirements
 
 * A CUDA GPU. Triton is needed for the fused kernels; without Triton the torch graphs run.
+* Qwen4-MoE models also need `tiktoken`, `flash-linear-attention` and `causal-conv1d` (see the
+  [README](../README.md#install)).
 * `compressed-tensors` for `refine` and `eval --kld_dataset`. Stage 1 must write a pack-quantized
   compressed-tensors checkpoint: `--format llm_compressor` with integer weights.
 * Stage 1 (`block_ap`) runs on the models that AutoRound tunes block by block. Stage 2 and the KL
