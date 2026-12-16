@@ -250,3 +250,33 @@ def test_comm_device_accepts_index_and_name():
     if torch.cuda.is_available():
         assert _as_comm_device(0) == torch.device("cuda", 0)
         assert _as_comm_device("0") == torch.device("cuda", 0)
+
+
+def _export_barrier_worker(rank, init_file, use_export_group):
+    import datetime
+    import time
+
+    import torch.distributed as dist
+
+    from auto_round.parallel import distributed as D
+
+    # the default group with a 2 s timeout stands for NCCL's 10 minutes
+    dist.init_process_group(
+        "gloo", init_method=f"file://{init_file}", rank=rank, world_size=2, timeout=datetime.timedelta(seconds=2)
+    )
+    D._make_export_group()
+    try:
+        if rank == 0:
+            time.sleep(4)  # rank 0 writes the export
+        if use_export_group:
+            D.export_barrier()
+        else:
+            D.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+def test_export_barrier_outlasts_the_default_group_timeout(tmp_path):
+    import torch.multiprocessing as mp
+
+    mp.spawn(_export_barrier_worker, args=(str(tmp_path / "rdzv"), True), nprocs=2, join=True)

@@ -45,7 +45,7 @@ from auto_round.context.model import ModelContext
 from auto_round.export.formats import OutputFormat, resolve_formats
 from auto_round.logger import logger
 from auto_round.parallel.distributed import (
-    barrier,
+    export_barrier,
     get_local_rank,
     get_rank,
     init_distributed,
@@ -2195,9 +2195,10 @@ class BaseOrchestrator:
             logger.warning("please run autoround.quantize first")
             return
         # Data parallel: rank 0 owns the export.  The others wait at the barrier
-        # so the process group is torn down only after the files are on disk.
+        # so the process group is torn down only after the files are on disk
+        # (a barrier with a long timeout: the export can take more than 10 minutes).
         if is_data_parallel() and not is_main_process():
-            barrier()
+            export_barrier()
             return (self.model, []) if return_folders else self.model
         folders = []
         if self.formats is None:
@@ -2295,7 +2296,7 @@ class BaseOrchestrator:
         # the other ranks never come here; they wait in synchronized_export, and a barrier on rank 0 alone would
         # pair with their broadcast and hang, or crash gloo)
         if is_data_parallel():
-            barrier()
+            export_barrier()
 
         if return_folders:
             if len(folders) == 1:

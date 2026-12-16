@@ -113,6 +113,7 @@ Environment variables:
 
 from __future__ import annotations
 
+import datetime
 import os
 import random
 from collections.abc import Sequence
@@ -132,6 +133,7 @@ __all__ = [
     "calib_batch_owner",
     "dp_rank",
     "dp_world_size",
+    "export_barrier",
     "get_local_rank",
     "get_rank",
     "get_world_size",
@@ -153,6 +155,12 @@ _DDP_BUCKET_MB_ENV = "AR_DDP_BUCKET_MB"
 
 _bootstrap_done = False
 _data_parallel_seed = 42
+
+#: How long the other ranks wait while rank 0 alone writes the export (the shards, the tensors copied from the original
+#: model and --ct_finalize). A barrier of the default process group gives up after its timeout (NCCL: 10 minutes), and
+#: torchrun then stops rank 0 in the middle of its writes. If rank 0 fails, torchrun stops the waiting ranks.
+EXPORT_WAIT_TIMEOUT = datetime.timedelta(hours=24)
+_export_group = None
 
 
 def set_data_parallel_seed(seed: int) -> None:
@@ -227,6 +235,7 @@ def init_distributed() -> bool:
         # guessing it from the current context (and so barrier() stops warning).
         init_kwargs["device_id"] = torch.device("cuda", local_rank)
     dist.init_process_group(backend=backend, **init_kwargs)
+    _make_export_group()
 
     logger.info(
         "AutoRound data parallel enabled: rank %d/%d, local_rank %d, backend %s",
@@ -348,6 +357,24 @@ def is_main_process() -> bool:
 def barrier() -> None:
     if is_distributed():
         _dist().barrier()
+
+
+def _make_export_group() -> None:
+    """Create the group of :func:`export_barrier` (every rank calls this, right after the default group)."""
+    global _export_group
+    _export_group = _dist().new_group(backend="gloo", timeout=EXPORT_WAIT_TIMEOUT)
+
+
+def export_barrier() -> None:
+    """A barrier for ranks that wait while rank 0 writes the export: on a gloo group with the timeout
+    :data:`EXPORT_WAIT_TIMEOUT`. A process group that AutoRound did not create has no such group, and the default
+    group's barrier is used."""
+    if not is_distributed():
+        return
+    if _export_group is None:
+        _dist().barrier()
+    else:
+        _dist().barrier(group=_export_group)
 
 
 # ---------------------------------------------------------------------------
