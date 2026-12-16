@@ -153,6 +153,25 @@ def test_finalizer_restores_config_copies_dirs_removes_strays(tmp_path):
     )
 
 
+def test_qwen4_keeps_in_proj_a_and_b_unless_the_layer_config_names_them():
+    from types import SimpleNamespace
+
+    from auto_round.compressors.base import _leave_layers_to_user_config
+    from auto_round.special_model_handler.ignore_layers import get_predefined_ignore_layers
+
+    m = torch.nn.Module()
+    m.config = SimpleNamespace(architectures=["Qwen4MoeForConditionalGeneration"], model_type="qwen4_moe")
+    m.layers = torch.nn.ModuleList([torch.nn.Module()])
+    m.layers[0].linear_attn = torch.nn.Module()
+    for proj in ("in_proj_a", "in_proj_b", "in_proj_qkv", "in_proj_z"):
+        setattr(m.layers[0].linear_attn, proj, torch.nn.Linear(4, 4))
+    pre = get_predefined_ignore_layers(m)
+    assert "linear_attn.in_proj_a" in pre and "linear_attn.in_proj_b" in pre
+    assert not [n for n, _ in m.named_modules() if "in_proj_qkv" in n and any(p in n for p in pre)]
+    kept = _leave_layers_to_user_config(m, pre, {"linear_attn.in_proj_a": {"bits": 8}})
+    assert "layers.0.linear_attn.in_proj_b" in kept and "layers.0.linear_attn.in_proj_a" not in kept
+
+
 def test_user_layer_config_outranks_predefined_ignores():
     from auto_round.compressors.base import _leave_layers_to_user_config
 

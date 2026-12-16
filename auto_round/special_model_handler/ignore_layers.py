@@ -139,7 +139,8 @@ register_ignore_layers(
     ],
 )
 
-# qwen4: keep hyper_connection and MoE gate modules in full precision.
+# qwen4: keep hyper_connection, MoE gate and the linear attention's in_proj_a / in_proj_b modules in full precision.
+# A --layer_config entry for one of them quantizes it.
 register_ignore_layers(
     matchers=[
         ArchitectureMatcher(r"Qwen4", mode="in"),
@@ -148,6 +149,8 @@ register_ignore_layers(
         "hyper_connection",
         "mlp.gate",  # MoE router gate
         "shared_expert",
+        "linear_attn.in_proj_a",  # one row per value head: the decay input of the gated delta rule
+        "linear_attn.in_proj_b",  # one row per value head: the beta input of the gated delta rule
     ],
 )
 
