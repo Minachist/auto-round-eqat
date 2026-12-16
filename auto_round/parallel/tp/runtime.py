@@ -94,7 +94,10 @@ def synchronized_export() -> Iterator[None]:
     """Share writer-only completion/failure, strictly after checkpoint gathering.
 
     Every rank must enter; only rank zero should perform checkpoint writing.
-    The writer's original exception propagates unchanged on rank zero.
+    The writer's original exception propagates unchanged on rank zero. The
+    other ranks wait for the writer on the gloo group of
+    ``ensure_export_group`` (timeout ``EXPORT_WAIT_TIMEOUT``): the default
+    group's timeout (NCCL: 10 minutes) is shorter than a large export.
 
     Yields:
         None while the writer saves the gathered checkpoint.
@@ -102,6 +105,9 @@ def synchronized_export() -> Iterator[None]:
     Raises:
         RuntimeError: Rank zero reports a writer failure to a non-writer rank.
     """
+    from auto_round.parallel.distributed import ensure_export_group
+
+    group = ensure_export_group()  # collective: every rank enters here
     failure = None
     try:
         yield
@@ -110,7 +116,7 @@ def synchronized_export() -> Iterator[None]:
         raise
     finally:
         status = [failure]
-        dist.broadcast_object_list(status, src=0)
+        dist.broadcast_object_list(status, src=0, group=group)
         if dist.get_rank() != 0 and status[0] is not None:
             raise RuntimeError(f"TP checkpoint writer failed: {status[0]}")
 

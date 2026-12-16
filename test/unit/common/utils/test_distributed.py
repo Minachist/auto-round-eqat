@@ -280,3 +280,64 @@ def test_export_barrier_outlasts_the_default_group_timeout(tmp_path):
     import torch.multiprocessing as mp
 
     mp.spawn(_export_barrier_worker, args=(str(tmp_path / "rdzv"), True), nprocs=2, join=True)
+
+
+def _tp_export_wait_worker(rank, init_file):
+    import datetime
+    import time
+
+    import torch.distributed as dist
+
+    from auto_round.parallel.tp.runtime import synchronized_export
+
+    # the default group with a 2 s timeout stands for NCCL's 10 minutes; native TP's group has no export group
+    dist.init_process_group(
+        "gloo", init_method=f"file://{init_file}", rank=rank, world_size=2, timeout=datetime.timedelta(seconds=2)
+    )
+    try:
+        with synchronized_export():
+            if rank == 0:
+                time.sleep(4)  # rank 0 writes the gathered checkpoint
+    finally:
+        dist.destroy_process_group()
+
+
+def test_tp_export_wait_outlasts_the_default_group_timeout(tmp_path):
+    import torch.multiprocessing as mp
+
+    mp.spawn(_tp_export_wait_worker, args=(str(tmp_path / "rdzv"),), nprocs=2, join=True)
+
+
+def _export_group_lifetime_worker(rank, tmp_dir):
+    import datetime
+
+    import torch.distributed as dist
+
+    from auto_round.parallel import distributed as D
+
+    def init(n):
+        dist.init_process_group(
+            "gloo",
+            init_method=f"file://{tmp_dir}/rdzv{n}",
+            rank=rank,
+            world_size=2,
+            timeout=datetime.timedelta(seconds=30),
+        )
+
+    init(0)
+    first = D.ensure_export_group()
+    assert first is not None and D.ensure_export_group() is first  # made once per default group
+    D.export_barrier()
+    dist.destroy_process_group()
+    init(1)
+    assert D._live_export_group() is None  # the old one went with the destroyed default group
+    second = D.ensure_export_group()
+    assert second is not None and second is not first
+    D.export_barrier()
+    dist.destroy_process_group()
+
+
+def test_export_group_is_made_once_per_default_group(tmp_path):
+    import torch.multiprocessing as mp
+
+    mp.spawn(_export_group_lifetime_worker, args=(str(tmp_path),), nprocs=2, join=True)

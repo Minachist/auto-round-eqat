@@ -133,6 +133,7 @@ __all__ = [
     "calib_batch_owner",
     "dp_rank",
     "dp_world_size",
+    "ensure_export_group",
     "export_barrier",
     "get_local_rank",
     "get_rank",
@@ -161,6 +162,7 @@ _data_parallel_seed = 42
 #: torchrun then stops rank 0 in the middle of its writes. If rank 0 fails, torchrun stops the waiting ranks.
 EXPORT_WAIT_TIMEOUT = datetime.timedelta(hours=24)
 _export_group = None
+_export_group_world = None  # the default group that _export_group was made with
 
 
 def set_data_parallel_seed(seed: int) -> None:
@@ -361,20 +363,44 @@ def barrier() -> None:
 
 def _make_export_group() -> None:
     """Create the group of :func:`export_barrier` (every rank calls this, right after the default group)."""
-    global _export_group
+    global _export_group, _export_group_world
     _export_group = _dist().new_group(backend="gloo", timeout=EXPORT_WAIT_TIMEOUT)
+    _export_group_world = _dist().group.WORLD
+
+
+def _live_export_group():
+    """The export group if it was made with the current default group, else ``None`` (after
+    ``destroy_process_group`` a new default group needs a new export group)."""
+    if _export_group is not None and _export_group_world is _dist().group.WORLD:
+        return _export_group
+    return None
+
+
+def ensure_export_group():
+    """The gloo group of :func:`export_barrier`, made now if the current process group has none (a process group
+    that :func:`init_distributed` did not create: native tensor parallel's, E2E-QP's, or one that existed before).
+
+    Making the group is collective: every rank must call this at the same point. Returns ``None`` when no process
+    group with more than one rank is active.
+    """
+    if not is_distributed():
+        return None
+    if _live_export_group() is None:
+        _make_export_group()
+    return _export_group
 
 
 def export_barrier() -> None:
     """A barrier for ranks that wait while rank 0 writes the export: on a gloo group with the timeout
-    :data:`EXPORT_WAIT_TIMEOUT`. A process group that AutoRound did not create has no such group, and the default
-    group's barrier is used."""
+    :data:`EXPORT_WAIT_TIMEOUT`. Without such a group (see :func:`ensure_export_group`), the default group's
+    barrier is used."""
     if not is_distributed():
         return
-    if _export_group is None:
+    group = _live_export_group()
+    if group is None:
         _dist().barrier()
     else:
-        _dist().barrier(group=_export_group)
+        _dist().barrier(group=group)
 
 
 # ---------------------------------------------------------------------------

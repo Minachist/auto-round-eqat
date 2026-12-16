@@ -45,6 +45,7 @@ from auto_round.context.model import ModelContext
 from auto_round.export.formats import OutputFormat, resolve_formats
 from auto_round.logger import logger
 from auto_round.parallel.distributed import (
+    ensure_export_group,
     export_barrier,
     get_local_rank,
     get_rank,
@@ -2197,6 +2198,8 @@ class BaseOrchestrator:
         # Data parallel: rank 0 owns the export.  The others wait at the barrier
         # so the process group is torn down only after the files are on disk
         # (a barrier with a long timeout: the export can take more than 10 minutes).
+        if is_data_parallel():
+            ensure_export_group()  # every rank is here; a process group made elsewhere has no export group yet
         if is_data_parallel() and not is_main_process():
             export_barrier()
             return (self.model, []) if return_folders else self.model

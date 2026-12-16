@@ -84,6 +84,10 @@ def init_dist():
     DEV = torch.device("cuda", local)
     if WORLD > 1 and not dist.is_initialized():
         dist.init_process_group("nccl", device_id=DEV)
+    if WORLD > 1:
+        from auto_round.parallel.distributed import ensure_export_group
+
+        ensure_export_group()  # the others wait on it while rank 0 writes the checkpoint (no 10 min NCCL timeout)
 
 
 def barrier():
@@ -1481,7 +1485,9 @@ def train_scales_qwen4(cfg, ckpt: str, output_dir: str | None = None) -> dict | 
         publish(str(part), output_dir)
         shutil.rmtree(tmp, ignore_errors=True)
         log(f"wrote {output_dir}")
-    barrier()
+    from auto_round.parallel.distributed import export_barrier
+
+    export_barrier()  # the others wait while rank 0 writes (on the gloo group of init_dist: it can take > 10 min)
     return result
 
 
