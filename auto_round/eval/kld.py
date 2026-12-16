@@ -31,8 +31,8 @@ holds the real lengths of padded .npy rows).
 
 Dense models load through transformers (``--device_map``: a device, or a JSON module -> device map, inline or a file);
 the candidate is the same model with each pack-quantized linear dequantized ((q - zero point) * scale in fp32, then
-bf16) and every other tensor of the checkpoint copied. Qwen4Exp (MoE) runs through its own streamed reference and
-expert-parallel student under torchrun (auto_round.algorithms.quantization.e2e_qp.qwen4_exp).
+bf16) and every other tensor of the checkpoint copied. Qwen4-MoE runs through its own streamed reference and
+expert-parallel student under torchrun (auto_round.algorithms.quantization.e2e_qp.qwen4_moe).
 
 Reported per dataset: the token mean (over measured positions), the row mean, the mean over groups of the row means
 (group_equal_mean, with groups), per-group figures, top-1 agreement and both models' NLL, quantiles of the per-token KL,
@@ -495,8 +495,8 @@ def evaluate_kld(
 ) -> dict:
     """{label: summary} of a quantized checkpoint against its reference model (see the module doc)."""
     ckpt = resolve_checkpoint(model)
-    if model_type(ref_model) == "qwen4_exp":
-        from auto_round.algorithms.quantization.e2e_qp.qwen4_exp import evaluate_kld_qwen4
+    if model_type(ref_model) == "qwen4_moe":
+        from auto_round.algorithms.quantization.e2e_qp.qwen4_moe import evaluate_kld_qwen4
 
         return evaluate_kld_qwen4(ckpt, ref_model, datasets, limit=limit, cache_dir=cache_dir, chunk=chunk)
     seqs = {label: load_sequences(path, limit) for label, path in datasets.items()}

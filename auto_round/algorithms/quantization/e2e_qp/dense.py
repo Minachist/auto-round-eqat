@@ -202,7 +202,7 @@ def train_scales(cfg, ckpt: str, output_dir: str | None = None, adapter=None) ->
 
     args = cfg = resolve_defaults(cfg, "dense")
     if args.val_from_rows or args.teacher_chunk_gib:
-        raise SystemExit("--val_from_rows / --teacher_chunk_gib: Qwen4-Exp only")
+        raise SystemExit("--val_from_rows / --teacher_chunk_gib: Qwen4-MoE only")
     # requests that cannot finish, refused before anything is loaded (not after training)
     if args.cache_only and not args.teacher_cache:
         raise SystemExit("--cache_only needs --teacher_cache DIR")

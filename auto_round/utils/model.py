@@ -3223,13 +3223,13 @@ def place_ngram_embeddings_for_tuning_(module: torch.nn.Module, gpu_devices: lis
 
 
 def install_qwen4_ngram_lookup_(model, source: str | None = None) -> int:
-    """Replace Qwen4-Exp's PLE n-gram embeddings by row lookups from AR_QWEN4_NGRAM_TABLE (once); returns how many.
+    """Replace Qwen4-MoE's PLE n-gram embeddings by row lookups from AR_QWEN4_NGRAM_TABLE (once); returns how many.
 
     source: the checkpoint directory (its n-gram shards give the table's shape); the model's name_or_path by default.
     """
-    from auto_round.modeling.qwen4_exp_ngram import NGramLookup, install
+    from auto_round.modeling.qwen4_moe_ngram import NGramLookup, install
 
-    if getattr(getattr(model, "config", None), "model_type", "") != "qwen4_exp":
+    if getattr(getattr(model, "config", None), "model_type", "") != "qwen4_moe":
         return 0
     if any(isinstance(m, NGramLookup) for m in model.modules()):
         return 0
@@ -3238,7 +3238,7 @@ def install_qwen4_ngram_lookup_(model, source: str | None = None) -> int:
 
         source = _resolve_model_source_dir(model)
     n = install(model, source, cache_bytes=1 << 30)
-    logger.info(f"Qwen4-Exp: {n} PLE n-gram embedding(s) looked up from {os.environ['AR_QWEN4_NGRAM_TABLE']}")
+    logger.info(f"Qwen4-MoE: {n} PLE n-gram embedding(s) looked up from {os.environ['AR_QWEN4_NGRAM_TABLE']}")
     return n
 
 
@@ -3257,8 +3257,8 @@ def hook_ngram_embeddings_on_cpu(model):
     Returns ``(has_top_level_ngram, raw_top_level_ngram_or_None)`` for backward
     compatibility with the calibration dispatch restore logic.
     """
-    # Qwen4-Exp with AR_QWEN4_NGRAM_TABLE: the PLE n-gram table is looked up row by row from that flat copy instead
-    # of being materialised (auto_round.modeling.qwen4_exp_ngram)
+    # Qwen4-MoE with AR_QWEN4_NGRAM_TABLE: the PLE n-gram table is looked up row by row from that flat copy instead
+    # of being materialised (auto_round.modeling.qwen4_moe_ngram)
     if os.environ.get("AR_QWEN4_NGRAM_TABLE"):
         install_qwen4_ngram_lookup_(model)
     # Per-layer / nested ngram embeddings (match any module attribute literally

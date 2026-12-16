@@ -15,7 +15,7 @@ The fork adds:
   in int8 or in files.
 * `--ct_finalize`: finishing steps for compressed-tensors exports.
 
-Stage 2 and the KL evaluation support `qwen3_5` (dense Qwen3.5-style models) and `qwen4_exp` (Qwen4-Exp MoE).
+Stage 2 and the KL evaluation support `qwen3_5` (dense Qwen3.5-style models) and `qwen4_moe` (Qwen4-MoE models such as Qwen4-35B-A3B).
 
 ## Install
 

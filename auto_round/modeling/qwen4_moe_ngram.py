@@ -11,14 +11,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Qwen4-Exp's PLE n-gram embedding, looked up row by row from memory-mapped files.
+"""Qwen4-MoE's PLE n-gram embedding, looked up row by row from memory-mapped files.
 
-Qwen4-Exp keeps a large n-gram table in the PLE of one decoder layer (Qwen4-35B-A3B: 128 shards of [1,250,028, 128]
+Qwen4-MoE keeps a large n-gram table in the PLE of one decoder layer (Qwen4-35B-A3B: 128 shards of [1,250,028, 128]
 bf16, 38.15 GiB). A forward pass only needs the rows its token n-grams name, so :class:`NGramLookup` gathers them from
 memory-mapped files instead of materialising the table:
 
 * ``AR_QWEN4_NGRAM_TABLE=<dir>``: a flat copy, ``<dir>/ngram_table.bf16.bin`` ([rows, dim] bf16, the shards one after
-  the other), e.g. on a fast drive (write it with ``python -m auto_round.modeling.qwen4_exp_ngram build <model> <dir>``);
+  the other), e.g. on a fast drive (write it with ``python -m auto_round.modeling.qwen4_moe_ngram build <model> <dir>``);
 * otherwise the shard tensors inside the model's own safetensors files, read in place.
 
 The values are the checkpoint's bytes either way. The indices are sorted and split over ``AR_QWEN4_NGRAM_THREADS``
@@ -240,5 +240,5 @@ if __name__ == "__main__":
     import sys
 
     if len(sys.argv) != 4 or sys.argv[1] != "build":
-        raise SystemExit("python -m auto_round.modeling.qwen4_exp_ngram build <model dir> <out dir>")
+        raise SystemExit("python -m auto_round.modeling.qwen4_moe_ngram build <model dir> <out dir>")
     print(build(sys.argv[2], sys.argv[3]))

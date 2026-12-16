@@ -47,10 +47,10 @@ def refine_and_save(model: str, config: E2EQPConfig, output_dir: str | None = No
     ckpt = resolve_checkpoint(model)
     with open(os.path.join(ckpt, "config.json")) as f:
         model_type = json.load(f).get("model_type", "")
-    if model_type == "qwen4_exp":
-        from auto_round.algorithms.quantization.e2e_qp.qwen4_exp import train_scales_qwen4
+    if model_type == "qwen4_moe":
+        from auto_round.algorithms.quantization.e2e_qp.qwen4_moe import train_scales_qwen4
 
-        return train_scales_qwen4(resolve_defaults(config, "qwen4_exp"), ckpt, output_dir)
+        return train_scales_qwen4(resolve_defaults(config, "qwen4_moe"), ckpt, output_dir)
     from auto_round.algorithms.quantization.e2e_qp.dense import train_scales
 
     return train_scales(resolve_defaults(config, "dense"), ckpt, output_dir)

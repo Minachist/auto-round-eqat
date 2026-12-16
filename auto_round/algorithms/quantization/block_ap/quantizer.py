@@ -552,7 +552,7 @@ class BlockAPQuantizer(SignRoundQuantizer):
             if getattr(module, "_bap_remote", False):
                 continue  # expert parallel: another rank's expert (meta here)
             if isinstance(module, torch.nn.Embedding) or "ngram" in module_name:
-                continue  # a lookup table (e.g. Qwen4Exp's PLE n-gram shards), whatever its size
+                continue  # a lookup table (e.g. Qwen4-MoE's PLE n-gram shards), whatever its size
             if not self._block_ap_config.train_router and (
                 "router" in type(module).__name__.lower() or module_name.split(".")[-1] == "gate"
             ):

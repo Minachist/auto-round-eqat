@@ -21,7 +21,7 @@ import pytest
 from auto_round.algorithms.quantization.e2e_qp import policy as P
 from auto_round.algorithms.quantization.e2e_qp import record as R
 
-QWEN4_RECIPE = {5: 6e-5, 4: 1e-4, 6: 3e-5, 8: 1e-5}  # e2e_qp.qwen4_exp.RECIPE_LR_BITS
+QWEN4_RECIPE = {5: 6e-5, 4: 1e-4, 6: 3e-5, 8: 1e-5}  # e2e_qp.qwen4_moe.RECIPE_LR_BITS
 QWEN4_FORMATS = [(4, 64, True), (5, 64, True), (6, 64, True), (8, 128, True)]
 
 

@@ -104,7 +104,7 @@ MIN_ITERS_FOR_TORCH_COMPILE = 10
 def _leave_layers_to_user_config(model, predefined: list, layer_config: dict) -> list:
     """The architecture's predefined full-precision layers, without those the user's layer_config sets explicitly.
 
-    Predefined ignores (e.g. Qwen4-Exp's hyper-connection and shared-expert projections) are substrings; they become
+    Predefined ignores (e.g. Qwen4-MoE's hyper-connection and shared-expert projections) are substrings; they become
     exact names with fixed_by_user, which outrank the user's patterns. A layer that one of the user's layer_config keys
     matches (as the resolver matches them) keeps the user's setting; the others stay full precision by name. Without
     such a layer the list is returned as it was.
@@ -2040,7 +2040,7 @@ class BaseOrchestrator:
         # restriction stands. GGUF has always bypassed this concern.
         if self.has_qlayer_outside_block and self.need_calib and not has_single_gguf_format:
             # AR_IMMEDIATE_PACK_OUTSIDE=1: the caller states that every quantized layer outside the blocks comes
-            # before the first block (e.g. Qwen4-Exp's hyper-connection layers), so capturing their inputs stops
+            # before the first block (e.g. Qwen4-MoE's hyper-connection layers), so capturing their inputs stops
             # before any block and never runs a packed one. Without immediate packing, a run that offloads its
             # blocks must reload the whole model to export it.
             pre_block_only = os.environ.get("AR_IMMEDIATE_PACK_OUTSIDE", "") not in ("", "0")

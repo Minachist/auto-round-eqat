@@ -35,7 +35,7 @@ implementation is a new one on top of AutoRound's block pipeline. The main diffe
 * Stage 1 (`block_ap`) runs on the models that AutoRound tunes block by block. Stage 2 and the KL
   evaluation support these model types:
   * `qwen3_5` (dense Qwen3.5-style models with hybrid linear and full attention);
-  * `qwen4_exp` (Qwen4-Exp MoE, under `torchrun`).
+  * `qwen4_moe` (Qwen4-MoE models such as Qwen4-35B-A3B, under `torchrun`).
 
   Other model types stop with `NotImplementedError` before a model is loaded.
 
@@ -50,7 +50,7 @@ Both stages read token IDs from files. Give the file to `--dataset`:
 * `rows_meta.json` (optional): `[{"len": ..., "prompt_len": ..., "id": ..., "group": ...}, ...]`, one entry
   per row. With prompt lengths, `refine --loss_positions response` and `eval --kld_dataset` use only the
   response positions.
-* `rows.npz` (Qwen4-Exp): `input_ids` `[N, L]`, `lengths` `[N]`, and optionally `prompt_lens`,
+* `rows.npz` (Qwen4-MoE): `input_ids` `[N, L]`, `lengths` `[N]`, and optionally `prompt_lens`,
   `heldout` (for `refine --val_from_rows`), `ids` and `groups`.
 
 [`examples/EfficientQAT/make_token_rows.py`](../examples/EfficientQAT/make_token_rows.py) writes these files
@@ -119,15 +119,15 @@ checkpoint with the trained scales. `--output_dir` must not exist. The run also 
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--nsamples`, `--val_samples` | 128, 16 (Qwen4-Exp: 30) | Rows used, and rows held out of training. |
-| `--epochs`, `--max_steps` | 4 (Qwen4-Exp: 1) | Passes over the training rows; stop after this many updates. |
-| `--accum` | 8 (Qwen4-Exp: 9) | Rows per optimizer update, split over the ranks. |
+| `--nsamples`, `--val_samples` | 128, 16 (Qwen4-MoE: 30) | Rows used, and rows held out of training. |
+| `--epochs`, `--max_steps` | 4 (Qwen4-MoE: 1) | Passes over the training rows; stop after this many updates. |
+| `--accum` | 8 (Qwen4-MoE: 9) | Rows per optimizer update, split over the ranks. |
 | `--lr` | `auto` | Learning rate of the scales. `auto` takes the lr of each bit width from a table. |
 | `--lr_bits` | | `BITS:LR[,...]`: the lr of these bit widths. |
 | `--mode` | `log` | Train the logarithm of the scale (`log`) or the scale itself (`abs`, lr 1e-5). |
 | `--adam_eps`, `--clip_grad`, `--min_lr_factor` | 1e-8, 1.0, 20 | AdamW eps, maximum gradient norm, and the end of the cosine schedule. |
 | `--select` | `last` | Keep the last update's scales, or those with the lowest held-out KL (`best`). |
-| `--loss_positions` | `all` (Qwen4-Exp: `response`) | The positions in the KL. `response` needs prompt lengths. |
+| `--loss_positions` | `all` (Qwen4-MoE: `response`) | The positions in the KL. `response` needs prompt lengths. |
 | `--teacher` | `ram` | Where the teacher's hidden states come from: computed once and kept in host memory (`ram`, one GPU), the BF16 model on each GPU (`online`), or its layers streamed from host memory (`stream`). |
 | `--teacher_cache` | | A directory for an int8 cache of the teacher's states. Later runs on the same rows and model use it again. |
 | `--student_from_ct`, `--embed_on_host`, `--ckpt_layers` | | Build the student from the checkpoint alone; keep its embeddings in host memory; recompute the activations of the first N layers (`all` by default) in the backward pass. |
@@ -146,7 +146,7 @@ python -m auto_round eval out/s2 --ref_model Qwen/Qwen3.5-4B \
 The reference model runs first and keeps the hidden states that its head reads. Then the quantized checkpoint
 replaces it, so the two models are never in memory together. `--kld_cache DIR` keeps the reference states for
 later runs. For each dataset the report gives the mean KL per token and per row, quantiles, top-1 agreement and
-the NLL of both models. Use `--device_map` to put a large dense model on several GPUs. Qwen4-Exp runs under
+the NLL of both models. Use `--device_map` to put a large dense model on several GPUs. Qwen4-MoE runs under
 `torchrun`.
 
 ## Memory
@@ -172,23 +172,23 @@ with an out-of-memory error.
 | `AR_BAP_COMM_DTYPE` | `fp32` (default) or `bf16` for Block-AP's gradient all-reduce. |
 | `AR_DDP_DISABLE=1` | Run single-process under `torchrun`. |
 | `AR_DDP_OMP_THREADS` | Intra-op threads per rank (`0` keeps the launcher's value). |
-| `AR_QWEN4_NGRAM_TABLE` | Qwen4-Exp: a directory with a flat copy of the PLE n-gram table. The rows are read from it as needed. Write it with `python -m auto_round.modeling.qwen4_exp_ngram build <model> <dir>`. |
-| `AR_IMMEDIATE_PACK_OUTSIDE=1` | Keep immediate packing when every quantized layer outside the blocks comes before the first block (for example Qwen4-Exp's hyper-connection layers). |
+| `AR_QWEN4_NGRAM_TABLE` | Qwen4-MoE: a directory with a flat copy of the PLE n-gram table. The rows are read from it as needed. Write it with `python -m auto_round.modeling.qwen4_moe_ngram build <model> <dir>`. |
+| `AR_IMMEDIATE_PACK_OUTSIDE=1` | Keep immediate packing when every quantized layer outside the blocks comes before the first block (for example Qwen4-MoE's hyper-connection layers). |
 | `USE_HUB_KERNELS=0` | (transformers) Use the layers of transformers instead of kernels from the Hub. Stage 2 loads its models with `use_kernels=False` in all cases. |
 
 ## Multi-GPU runs
 
 Start both stages with `torchrun --nproc_per_node=<GPUs>`. Each rank holds a share of the calibration rows,
 and rank 0 writes the checkpoint. With MoE expert parallelism (Block-AP on MoE blocks, and `refine` on
-Qwen4-Exp), the rows of a step and `--bap_val` must be multiples of the number of ranks. `AR_RESUME_DIR` is
+Qwen4-MoE), the rows of a step and `--bap_val` must be multiples of the number of ranks. `AR_RESUME_DIR` is
 not supported with data parallel.
 
 NCCL can sum the gradients in a different order from one run to the next, so two runs on several GPUs are not
 bit-identical. Compare results with the run-to-run spread, not bit for bit.
 
-## Qwen4-Exp (MoE)
+## Qwen4-MoE
 
-[`examples/EfficientQAT/qwen4_exp_w4g64.sh`](../examples/EfficientQAT/qwen4_exp_w4g64.sh) is a full run for
+[`examples/EfficientQAT/qwen4_moe_w4g64.sh`](../examples/EfficientQAT/qwen4_moe_w4g64.sh) is a full run for
 Qwen4-35B-A3B on three 24 GB GPUs:
 
 * `AR_DISK_STREAM_MODEL=1` and `AR_QWEN4_NGRAM_TABLE` keep the host memory down.

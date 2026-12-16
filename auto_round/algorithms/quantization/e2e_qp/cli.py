@@ -60,7 +60,7 @@ def build_refine_parser(*, prog: str = "auto_round refine") -> argparse.Argument
         "--dataset",
         required=True,
         help="Token ids, one sample per row: a .npy [N, L] (<file>_len.npy: the real lengths of padded rows) "
-        "or, for Qwen4-Exp, a .npz (input_ids, lengths, prompt_lens, heldout).",
+        "or, for Qwen4-MoE, a .npz (input_ids, lengths, prompt_lens, heldout).",
     )
     p.add_argument("--output_dir", default=None, help="Where the refined checkpoint is written (must not exist).")
     g = p.add_argument_group("Training")
@@ -69,18 +69,18 @@ def build_refine_parser(*, prog: str = "auto_round refine") -> argparse.Argument
         "--val_samples",
         type=int,
         default=None,
-        help="Rows held out; their KL is measured each epoch (default: dense 16, Qwen4-Exp 30).",
+        help="Rows held out; their KL is measured each epoch (default: dense 16, Qwen4-MoE 30).",
     )
     g.add_argument(
         "--val_from_rows",
         action="store_true",
-        help="Hold out the rows the .npz marks heldout (Qwen4-Exp) instead of --val_samples random ones.",
+        help="Hold out the rows the .npz marks heldout (Qwen4-MoE) instead of --val_samples random ones.",
     )
     g.add_argument(
-        "--epochs", type=int, default=None, help="Passes over the training rows (default: dense 4, Qwen4-Exp 1)."
+        "--epochs", type=int, default=None, help="Passes over the training rows (default: dense 4, Qwen4-MoE 1)."
     )
     g.add_argument("--max_steps", type=int, default=d.max_steps, help="Stop after this many updates.")
-    g.add_argument("--accum", type=int, default=None, help="Rows per optimizer update (default: dense 8, Qwen4-Exp 9).")
+    g.add_argument("--accum", type=int, default=None, help="Rows per optimizer update (default: dense 8, Qwen4-MoE 9).")
     g.add_argument(
         "--lr",
         type=_lr,
@@ -105,14 +105,14 @@ def build_refine_parser(*, prog: str = "auto_round refine") -> argparse.Argument
         "--val_every",
         type=int,
         default=None,
-        help="Also measure the held-out KL every N updates (default: dense 0 = per epoch, Qwen4-Exp 24).",
+        help="Also measure the held-out KL every N updates (default: dense 0 = per epoch, Qwen4-MoE 24).",
     )
     g.add_argument(
         "--loss_positions",
         choices=LOSS_POSITIONS,
         default=None,
         help="Positions in the KL: all, or the response only (prompt lengths: <file>_meta.json or the .npz) "
-        "(default: dense all, Qwen4-Exp response).",
+        "(default: dense all, Qwen4-MoE response).",
     )
     g.add_argument("--calib_lens", default=d.calib_lens, help="'auto' (<file>_len.npy), 'none' or a path.")
     g.add_argument("--calib_meta", default=d.calib_meta, help="'auto' (<file>_meta.json) or a path.")
@@ -121,7 +121,7 @@ def build_refine_parser(*, prog: str = "auto_round refine") -> argparse.Argument
         "--log_every",
         type=int,
         default=None,
-        help="Print the train KL every N updates (default: dense 100, Qwen4-Exp 10).",
+        help="Print the train KL every N updates (default: dense 100, Qwen4-MoE 10).",
     )
     m = p.add_argument_group("Memory (chosen by the user; a run that does not fit fails with out of memory)")
     m.add_argument(
@@ -142,7 +142,7 @@ def build_refine_parser(*, prog: str = "auto_round refine") -> argparse.Argument
         "--teacher_chunk_gib",
         type=float,
         default=d.teacher_chunk_gib,
-        help="Qwen4-Exp: fill the teacher cache in chunks of rows whose hidden states fit this many GiB per "
+        help="Qwen4-MoE: fill the teacher cache in chunks of rows whose hidden states fit this many GiB per "
         "rank (0: all rows at once).",
     )
     m.add_argument("--student_from_ct", action="store_true", help="Build the student from the checkpoint alone.")

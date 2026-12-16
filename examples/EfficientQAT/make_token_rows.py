@@ -30,7 +30,7 @@ Output (``--output rows.npy``):
 * ``rows_meta.json``: ``[{"len", "prompt_len", "id", "group"}, ...]``, when every sample is a conversation that
   ends with an assistant message.
 
-With ``--npz`` it writes one ``rows.npz`` instead (the format of Qwen4-Exp's ``refine`` and evaluation):
+With ``--npz`` it writes one ``rows.npz`` instead (the format of Qwen4-MoE's ``refine`` and evaluation):
 ``input_ids``, ``lengths``, ``prompt_lens`` (when known), ``ids``, ``groups`` and ``heldout`` (``--heldout N``
 marks N random rows).
 
@@ -78,7 +78,7 @@ def main(argv=None):
     p.add_argument("--seqlen", type=int, default=2048, help="Skip samples longer than this.")
     p.add_argument("--nsamples", type=int, default=None, help="Stop after this many rows (default: all).")
     p.add_argument("--skip", type=int, default=0, help="Skip the first N usable samples (e.g. those of another stage).")
-    p.add_argument("--npz", action="store_true", help="Write one .npz (Qwen4-Exp) instead of .npy + side files.")
+    p.add_argument("--npz", action="store_true", help="Write one .npz (Qwen4-MoE) instead of .npy + side files.")
     p.add_argument("--heldout", type=int, default=0, help="With --npz: mark N random rows as held out.")
     p.add_argument("--seed", type=int, default=0, help="Seed of --heldout.")
     args = p.parse_args(argv)

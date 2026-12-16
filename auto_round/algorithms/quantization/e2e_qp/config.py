@@ -36,11 +36,11 @@ class E2EQPConfig:
             rows (each row is then cut to its length) and, for ``loss_positions="response"``, ``<file>_meta.json``
             ([{len, prompt_len, ...}]) where each response starts.
         nsamples: Rows used (the first ones), including the held-out ones.
-        val_samples: Rows held out of training (None: dense 16, Qwen4-Exp 30); their KL is measured after every epoch
+        val_samples: Rows held out of training (None: dense 16, Qwen4-MoE 30); their KL is measured after every epoch
             and every ``val_every`` updates.
-        val_from_rows: Hold out the rows the .npz marks ``heldout`` instead of ``val_samples`` random ones (Qwen4-Exp).
-        epochs: Passes over the training rows (None: dense 4, Qwen4-Exp 1). ``max_steps`` stops earlier.
-        accum: Rows per optimizer update, split over the ranks under torchrun (None: dense 8, Qwen4-Exp 9).
+        val_from_rows: Hold out the rows the .npz marks ``heldout`` instead of ``val_samples`` random ones (Qwen4-MoE).
+        epochs: Passes over the training rows (None: dense 4, Qwen4-MoE 1). ``max_steps`` stops earlier.
+        accum: Rows per optimizer update, split over the ranks under torchrun (None: dense 8, Qwen4-MoE 9).
         lr: The AdamW lr of the scales: a number, or "auto" (the measured lr of each bit width; the default with the log
             scale). ``lr_bits`` ("BITS:LR[,...]") overrides it per bit width.
         mode: "log" trains the log of the scale's magnitude (the sign stays), "abs" the scale itself (lr default 1e-5).
@@ -48,14 +48,14 @@ class E2EQPConfig:
         clip_grad: Max gradient norm (<= 0: no clipping).
         adam_eps: AdamW eps (None: 1e-8).
         select: The kept scales: "last" (None: the default) or "best" (lowest held-out KL, step 0 included).
-        val_every: Also measure the held-out KL every this many steps (0: per epoch only; None: dense 0, Qwen4-Exp 24).
+        val_every: Also measure the held-out KL every this many steps (0: per epoch only; None: dense 0, Qwen4-MoE 24).
         kl_chunk: Positions per chunk of the full-vocabulary KL.
         teacher: Where the teacher's last hidden states come from: "ram" (computed once, kept on the host; one GPU),
             "online" (the BF16 model on each GPU), "stream" (its layers streamed from page-locked host memory).
-        teacher_cache: A directory of a cache of the teacher's states (dense: int8; Qwen4-Exp: bf16 with the PLE n-gram
+        teacher_cache: A directory of a cache of the teacher's states (dense: int8; Qwen4-MoE: bf16 with the PLE n-gram
             rows, required): the rows it lacks are computed first, then the teacher is released; later runs on the
             same rows and model reuse it.
-        teacher_chunk_gib: Qwen4-Exp: the rows go through the streamed teacher in chunks whose hidden states fit this
+        teacher_chunk_gib: Qwen4-MoE: the rows go through the streamed teacher in chunks whose hidden states fit this
             many GiB per rank (0: all at once).
         cache_batch: Rows per teacher pass while filling the cache.
         cache_only: Fill the cache and stop.
@@ -66,11 +66,11 @@ class E2EQPConfig:
         ckpt_layers: Decoder layers (from the first) that recompute their activations in the backward: "all" or a
             number (0: none).
         loss_positions: "all" positions that predict a next token, or only the "response" (from prompt_len - 1)
-            (None: dense "all", Qwen4-Exp "response").
+            (None: dense "all", Qwen4-MoE "response").
         calib_lens / calib_meta: "auto" (next to ``dataset``), "none" (lengths only) or a path.
         seed: Order of the rows.
         max_steps: Stop after this many updates.
-        log_every: Print the train KL every this many updates (0: per epoch only; None: dense 100, Qwen4-Exp 10).
+        log_every: Print the train KL every this many updates (0: per epoch only; None: dense 100, Qwen4-MoE 10).
         stop_after_step: For checks: stop after this many updates with the full schedule, writing nothing.
 
     Settings left None take the default of the model's trainer (``resolve_defaults``), as AutoRound's recipes fill
@@ -132,7 +132,7 @@ class E2EQPConfig:
 #: each trainer's defaults for the settings left None
 TRAINER_DEFAULTS = {
     "dense": {"val_samples": 16, "epochs": 4, "accum": 8, "loss_positions": "all", "val_every": 0, "log_every": 100},
-    "qwen4_exp": {
+    "qwen4_moe": {
         "val_samples": 30,
         "epochs": 1,
         "accum": 9,
@@ -144,6 +144,6 @@ TRAINER_DEFAULTS = {
 
 
 def resolve_defaults(config: E2EQPConfig, trainer: str) -> E2EQPConfig:
-    """config with its None settings set to the trainer's defaults ("dense" or "qwen4_exp"); given values stay."""
+    """config with its None settings set to the trainer's defaults ("dense" or "qwen4_moe"); given values stay."""
     fill = {k: v for k, v in TRAINER_DEFAULTS[trainer].items() if getattr(config, k) is None}
     return dataclasses.replace(config, **fill) if fill else config

@@ -187,8 +187,8 @@ def test_refine_cli_builds_the_config():
         d.seed,
     ) == (128, 16, 4, 8, "auto", "log", 20.0, 1.0, 256, "ram", "all", None, 42)
     assert (d.loss_positions, d.val_every, d.log_every) == ("all", 0, 100)
-    # the Qwen4-Exp trainer's defaults; a given value stays
-    q = resolve_defaults(E2EQPConfig(teacher_model="t", dataset="d.npz", epochs=2), "qwen4_exp")
+    # the Qwen4-MoE trainer's defaults; a given value stays
+    q = resolve_defaults(E2EQPConfig(teacher_model="t", dataset="d.npz", epochs=2), "qwen4_moe")
     assert (q.val_samples, q.epochs, q.accum, q.loss_positions, q.val_every, q.log_every) == (
         30,
         2,

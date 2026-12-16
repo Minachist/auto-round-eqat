@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Qwen4-Exp (MoE) for EfficientQAT's stage 2 and the KL evaluation: the streamed BF16 reference, the expert-parallel
+"""Qwen4-MoE for EfficientQAT's stage 2 and the KL evaluation: the streamed BF16 reference, the expert-parallel
 student, the training loop:
 
 * the reference (``fill_reference_cache``) streams the BF16 decoder layer by layer from the checkpoint files; each rank
@@ -233,7 +233,7 @@ class TeacherCache:
 
 # ------------------------------------------------------------------ model pieces
 def modeling():
-    from transformers.models.qwen4_exp import modeling_qwen4_exp as M
+    from transformers.models.qwen4_moe import modeling_qwen4_moe as M
 
     require_batched_qsa(M)
     return M
@@ -289,7 +289,7 @@ class IndexerReplay:
 
     @classmethod
     def install(cls, M):
-        Ix = M.Qwen4ExpTextQSAIndexer
+        Ix = M.Qwen4MoeTextQSAIndexer
         if getattr(Ix.forward, "_e2e_replay", False):
             return
         orig = Ix.forward
@@ -312,16 +312,16 @@ def require_batched_qsa(M):
     ``create_compression_mask``)."""
     import inspect
 
-    params = inspect.signature(M.Qwen4ExpTextQSAIndexer.forward).parameters
+    params = inspect.signature(M.Qwen4MoeTextQSAIndexer.forward).parameters
     if "cache" not in params or not hasattr(M, "create_compression_mask"):
         raise RuntimeError(
-            "Qwen4-Exp support needs transformers' batched QSA (indexer(cache=...) returning top-k indices)"
+            "Qwen4-MoE support needs transformers' batched QSA (indexer(cache=...) returning top-k indices)"
         )
 
 
 def skeleton(M, tcfg, i: int) -> nn.Module:
     with torch.device("meta"):
-        layer = M.Qwen4ExpTextDecoderLayer(tcfg, i)
+        layer = M.Qwen4MoeTextDecoderLayer(tcfg, i)
     layer = layer.to(BF16)
     if layer.layer_type != "linear_attention":
         layer.self_attn.indexer._e2e_key = i
@@ -329,7 +329,7 @@ def skeleton(M, tcfg, i: int) -> nn.Module:
 
 
 def make_ctx(M, tcfg, rotary, ids: torch.Tensor) -> dict:
-    """A decoder layer's arguments for one row (batch 1, no padding), built as transformers' Qwen4ExpTextModel.forward
+    """A decoder layer's arguments for one row (batch 1, no padding), built as transformers' Qwen4MoeTextModel.forward
     does (no cache, an all-ones attention mask): the compression mask, the recurrent mask, rotary on the (4, 1, T)
     positions without the text one, the PLE ids."""
     T = ids.shape[1]
@@ -349,7 +349,7 @@ def make_ctx(M, tcfg, rotary, ids: torch.Tensor) -> dict:
 
 
 def dense_experts_forward(self, hidden_states, top_k_index, top_k_weights):
-    """transformers' Qwen4ExpTextExperts computation without a host sync per expert (the rows sorted once)."""
+    """transformers' Qwen4MoeTextExperts computation without a host sync per expert (the rows sorted once)."""
     k = top_k_index.shape[-1]
     eid = top_k_index.reshape(-1)
     order = torch.argsort(eid, stable=True)
@@ -371,7 +371,7 @@ def dense_experts_forward(self, hidden_states, top_k_index, top_k_weights):
 
 
 def ngram_lookup(model_dir: str):
-    from auto_round.modeling.qwen4_exp_ngram import NGramLookup, table_dir_from_env
+    from auto_round.modeling.qwen4_moe_ngram import NGramLookup, table_dir_from_env
 
     return NGramLookup(model_dir, table_dir_from_env())
 
@@ -387,9 +387,9 @@ def fill_reference_cache(model: str, rows: Rows, directory: str, chunk_gib: floa
         return
     W = Weights(model)
     H = tcfg.hidden_size * tcfg.hc_count
-    rotary = M.Qwen4ExpTextRotaryEmbedding(config=tcfg).to(DEV)
+    rotary = M.Qwen4MoeTextRotaryEmbedding(config=tcfg).to(DEV)
     with torch.device("meta"):
-        mixer = M.Qwen4ExpTextGatedResidual(tcfg, use_combine=False)
+        mixer = M.Qwen4MoeTextGatedResidual(tcfg, use_combine=False)
     mixer = mixer.to(BF16).to_empty(device=DEV)
     load_fp(mixer, PFX + "hyper_connection_mixer.", W)
     # the rows go through the layers in chunks of consecutive rows whose positions fit chunk_gib of hidden states per
@@ -893,7 +893,7 @@ class Student:
         self.head = deq["lm_head"].to(DEV)
         del deq
         with torch.device("meta"):
-            mixer = M.Qwen4ExpTextGatedResidual(tcfg, use_combine=False)
+            mixer = M.Qwen4MoeTextGatedResidual(tcfg, use_combine=False)
         mixer = mixer.to(BF16)
         mp = PFX + "hyper_connection_mixer."
         mq = [n for n in qnames if n.startswith(mp)]
@@ -910,7 +910,7 @@ class Student:
             set_module(mixer, n[len(mp) :], q)
             self.mixer_q.append(q)
         self.mixer = mixer.eval()
-        self.rotary = M.Qwen4ExpTextRotaryEmbedding(config=tcfg).to(DEV)
+        self.rotary = M.Qwen4MoeTextRotaryEmbedding(config=tcfg).to(DEV)
         # 4) two GPU slots
         mx = max(self.layer_bytes)
         self.slots = [torch.empty(mx, dtype=torch.uint8, device=DEV) for _ in range(2)]
@@ -1099,12 +1099,12 @@ def evaluate_kld_qwen4(
     cache_dir: str | None = None,
     chunk: int = 256,
 ) -> dict:
-    """``auto_round eval --kld_dataset`` for Qwen4-Exp (under torchrun): each dataset's reference states come from
+    """``auto_round eval --kld_dataset`` for Qwen4-MoE (under torchrun): each dataset's reference states come from
     cache_dir/<label> (filled first when it does not exist), then the student scores its rows."""
     from auto_round.eval.kld import KLDAccumulator
 
     if not cache_dir:
-        raise ValueError("Qwen4-Exp evaluation needs --kld_cache DIR (the reference states of each dataset)")
+        raise ValueError("Qwen4-MoE evaluation needs --kld_cache DIR (the reference states of each dataset)")
     init_dist()
     M = modeling()
     IndexerReplay.install(M)
@@ -1215,7 +1215,7 @@ def policy_record(policy: dict) -> dict:
     }
 
 
-#: a refine setting the Qwen4-Exp trainer does not have, with the value that means "not asked for"
+#: a refine setting the Qwen4-MoE trainer does not have, with the value that means "not asked for"
 DENSE_ONLY = {
     "mode": "log",
     "teacher": "ram",
@@ -1230,14 +1230,14 @@ DENSE_ONLY = {
 
 
 def train_scales_qwen4(cfg, ckpt: str, output_dir: str | None = None) -> dict | None:
-    """E2E-QP of a Qwen4-Exp checkpoint (under torchrun): train its scales as cfg (an E2EQPConfig with the defaults
+    """E2E-QP of a Qwen4-MoE checkpoint (under torchrun): train its scales as cfg (an E2EQPConfig with the defaults
     resolved) says and write the checkpoint with them to output_dir. With cfg.cache_only, fill the reference cache and
     stop. Returns the result on rank 0 (None elsewhere and with cache_only)."""
     asked = [k for k, v in DENSE_ONLY.items() if getattr(cfg, k) != v]
     if asked:
-        raise ValueError(f"{', '.join(asked)}: not available for Qwen4-Exp (dense models only)")
+        raise ValueError(f"{', '.join(asked)}: not available for Qwen4-MoE (dense models only)")
     if not cfg.teacher_cache:
-        raise ValueError("Qwen4-Exp needs --teacher_cache DIR (the reference states of the rows)")
+        raise ValueError("Qwen4-MoE needs --teacher_cache DIR (the reference states of the rows)")
     if not cfg.cache_only and not output_dir:
         raise ValueError("the trained checkpoint needs an output directory")
     if output_dir:

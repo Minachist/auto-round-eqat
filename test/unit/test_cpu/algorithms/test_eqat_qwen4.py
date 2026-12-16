@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU checks of the Qwen4-Exp pieces of EfficientQAT on the AutoRound commands: the .npz token rows, the n-gram
+"""CPU checks of the Qwen4-MoE pieces of EfficientQAT on the AutoRound commands: the .npz token rows, the n-gram
 lookup, the finalizer's opt-in steps, the user's layer_config over predefined ignores, the Qwen4 reference cache and
 checkpoint writer, refine's per-model defaults.
 """
@@ -71,7 +71,7 @@ def _ngram_model(tmp_path, shards=3, rows=5, dim=4):
 
 
 def test_ngram_lookup_from_shards_and_flat_table(tmp_path):
-    from auto_round.modeling.qwen4_exp_ngram import NGramLookup, build, ngram_shards
+    from auto_round.modeling.qwen4_moe_ngram import NGramLookup, build, ngram_shards
 
     model, full = _ngram_model(tmp_path)
     assert [k.rsplit("shard_", 1)[1] for _, k in ngram_shards(model)] == ["0.weight", "1.weight", "2.weight"]
@@ -96,7 +96,7 @@ def test_ngram_lookup_from_shards_and_flat_table(tmp_path):
 def test_ngram_lookup_installed_on_a_meta_skeleton_once(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
-    from auto_round.modeling.qwen4_exp_ngram import NGramLookup, build
+    from auto_round.modeling.qwen4_moe_ngram import NGramLookup, build
     from auto_round.utils.model import install_qwen4_ngram_lookup_
 
     model_dir, full = _ngram_model(tmp_path)
@@ -108,9 +108,9 @@ def test_ngram_lookup_installed_on_a_meta_skeleton_once(tmp_path, monkeypatch):
     ple, layer, root = torch.nn.Module(), torch.nn.Module(), torch.nn.Module()
     ple.ple_embedding, layer.ple = emb, ple
     root.layers = torch.nn.ModuleList([torch.nn.Module(), layer])
-    root.config = SimpleNamespace(model_type="qwen4_exp_text")
-    assert install_qwen4_ngram_lookup_(root, model_dir) == 0  # only the qwen4_exp model
-    root.config = SimpleNamespace(model_type="qwen4_exp")
+    root.config = SimpleNamespace(model_type="qwen4_moe_text")
+    assert install_qwen4_ngram_lookup_(root, model_dir) == 0  # only the qwen4_moe model
+    root.config = SimpleNamespace(model_type="qwen4_moe")
     assert install_qwen4_ngram_lookup_(root, model_dir) == 1
     look = emb.ngram_embedding
     assert isinstance(look, NGramLookup) and not any(t.is_meta for t in layer.buffers())
@@ -192,7 +192,7 @@ def _rows(tmp_path, lengths, heldout=None):
 
 
 def test_qwen4_reference_cache_refuses_other_rows_and_short_files(tmp_path):
-    from auto_round.algorithms.quantization.e2e_qp import qwen4_exp as Q
+    from auto_round.algorithms.quantization.e2e_qp import qwen4_moe as Q
 
     rows = Q.Rows(_rows(tmp_path, [4, 3, 2]))
     d = str(tmp_path / "cache")
@@ -214,7 +214,7 @@ def test_qwen4_reference_cache_refuses_other_rows_and_short_files(tmp_path):
 def test_qwen4_checkpoint_writer_replaces_exactly_the_trained_scales(tmp_path):
     from safetensors import safe_open
 
-    from auto_round.algorithms.quantization.e2e_qp import qwen4_exp as Q
+    from auto_round.algorithms.quantization.e2e_qp import qwen4_moe as Q
 
     src, scales = tmp_path / "s1", tmp_path / "scales"
     src.mkdir()
@@ -247,7 +247,7 @@ def test_qwen4_checkpoint_writer_replaces_exactly_the_trained_scales(tmp_path):
 def test_qwen4_student_reads_a_bf16_head_and_embedding(tmp_path):
     """W8A16 with no layer_config keeps lm_head and the embedding in BF16: the student (stage 2 and the KL evaluation)
     reads them as written (a quantized lm_head was assumed before, KeyError 'lm_head')."""
-    from auto_round.algorithms.quantization.e2e_qp import qwen4_exp as Q
+    from auto_round.algorithms.quantization.e2e_qp import qwen4_moe as Q
 
     emb, head = torch.randn(6, 4).bfloat16(), torch.randn(6, 4).bfloat16()
     _safetensors(tmp_path / "model.safetensors", {Q.PFX + "embed_tokens.weight": emb, "lm_head.weight": head})
@@ -256,12 +256,12 @@ def test_qwen4_student_reads_a_bf16_head_and_embedding(tmp_path):
 
 
 def test_refine_dispatches_qwen4_and_refuses_dense_only_settings(tmp_path):
-    from auto_round.algorithms.quantization.e2e_qp import qwen4_exp as Q
+    from auto_round.algorithms.quantization.e2e_qp import qwen4_moe as Q
     from auto_round.algorithms.quantization.e2e_qp.config import E2EQPConfig, resolve_defaults
 
-    cfg = resolve_defaults(E2EQPConfig(teacher_model="t", dataset="d.npz", embed_on_host=True), "qwen4_exp")
+    cfg = resolve_defaults(E2EQPConfig(teacher_model="t", dataset="d.npz", embed_on_host=True), "qwen4_moe")
     with pytest.raises(ValueError, match="embed_on_host"):
         Q.train_scales_qwen4(cfg, str(tmp_path), str(tmp_path / "out"))
-    cfg = resolve_defaults(E2EQPConfig(teacher_model="t", dataset="d.npz"), "qwen4_exp")
+    cfg = resolve_defaults(E2EQPConfig(teacher_model="t", dataset="d.npz"), "qwen4_moe")
     with pytest.raises(ValueError, match="teacher_cache"):
         Q.train_scales_qwen4(cfg, str(tmp_path), str(tmp_path / "out"))

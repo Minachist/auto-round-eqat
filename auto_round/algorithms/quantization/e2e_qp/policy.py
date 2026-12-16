@@ -26,7 +26,7 @@ The lr of a bit width, first match wins:
 4. the single lr given (lr, a number), else the trainer's default (default_lr).
 
 A trainer may bring a recipe of its own (rule 3): the dense trainer has none, so every width takes --lr or its
-default; the Qwen4-Exp trainer has one, and an explicit --lr_bits replaces the whole recipe.
+default; the Qwen4-MoE trainer has one, and an explicit --lr_bits replaces the whole recipe.
 """
 
 from __future__ import annotations
