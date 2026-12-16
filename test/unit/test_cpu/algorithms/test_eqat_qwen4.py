@@ -244,6 +244,17 @@ def test_qwen4_checkpoint_writer_replaces_exactly_the_trained_scales(tmp_path):
         Q.write_ckpt(str(src), tmp_path / "s3", scales, ranks=1)
 
 
+def test_qwen4_student_reads_a_bf16_head_and_embedding(tmp_path):
+    """W8A16 with no layer_config keeps lm_head and the embedding in BF16: the student (stage 2 and the KL evaluation)
+    reads them as written (a quantized lm_head was assumed before, KeyError 'lm_head')."""
+    from auto_round.algorithms.quantization.e2e_qp import qwen4_exp as Q
+
+    emb, head = torch.randn(6, 4).bfloat16(), torch.randn(6, 4).bfloat16()
+    _safetensors(tmp_path / "model.safetensors", {Q.PFX + "embed_tokens.weight": emb, "lm_head.weight": head})
+    got = Q.head_and_embed(Q.Weights(str(tmp_path)), {}, None)
+    assert torch.equal(got[Q.PFX + "embed_tokens"], emb) and torch.equal(got["lm_head"], head)
+
+
 def test_refine_dispatches_qwen4_and_refuses_dense_only_settings(tmp_path):
     from auto_round.algorithms.quantization.e2e_qp import qwen4_exp as Q
     from auto_round.algorithms.quantization.e2e_qp.config import E2EQPConfig, resolve_defaults

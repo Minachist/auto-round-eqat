@@ -24,8 +24,8 @@ student, the training loop:
   all-to-all and come back in their (token, k) order, summed in fp32 (no atomics); the QSA indexer's selection is
   recorded in the forward and replayed in the recomputing backward;
 * the KL of a row is the full-vocabulary KL(reference || student) at its measured positions: fp32 logits from the bf16
-  heads (the reference's BF16 lm_head on the cached states, the student's own dequantized lm_head), chunks of 256,
-  summed in fp32 and divided by the positions.
+  heads (the reference's BF16 lm_head on the cached states, the student's own lm_head, dequantized or BF16 as
+  written), chunks of 256, summed in fp32 and divided by the positions.
 
 Rows are a .npz (``input_ids`` [N, L], ``lengths``; ``prompt_lens`` for the response positions, ``heldout`` for
 ``val_from_rows``, ``ids`` / ``groups`` for the results). Run under torchrun (one process per GPU); every rank must get
@@ -713,6 +713,24 @@ def quantized_names(W: Weights) -> list[str]:
     )
 
 
+def head_and_embed(W: Weights, largs: dict, K) -> dict[str, torch.Tensor]:
+    """The embedding and lm_head as bf16, by name: dequantized once where the checkpoint quantized them (K, the Block-AP
+    kernels, on DEV), the BF16 weight as written otherwise (AutoRound keeps both in BF16 unless asked)."""
+    out = {}
+    for n in (PFX + "embed_tokens", "lm_head"):
+        if n + ".weight_packed" not in W:
+            out[n] = W.get(n + ".weight").to(BF16)
+            log(f"student: {n.removeprefix(PFX)} BF16 (not quantized)")
+            continue
+        bits, gs, _ = largs[n]
+        shape = W.get(n + ".weight_shape").tolist()
+        q = QLin(shape[0], shape[1], bits, gs, W.get(n + ".weight_scale"), n)
+        q.packed = ct_codes_to_kernel(K, W.get(n + ".weight_packed"), bits, shape)
+        with torch.no_grad():
+            out[n] = K.dq_forward(q.packed, q.zoff, q.scale(), q.cbits, gs, shape[1], out_dtype=BF16)
+    return out
+
+
 class Student:
     """The student, streamed layer by layer: the integers of the dense linears and of the rank's experts on the host,
     read into two GPU slots."""
@@ -869,24 +887,10 @@ class Student:
         self.e_scale_dtype = W.get(f"{PFX}layers.0.mlp.experts.0.gate_proj.weight_scale").dtype
         self.registered = host_register(self.host)
         log(f"student: host store {'pinned' if self.registered else 'NOT pinned'}")
-        # 3) outside the layers: the embedding (looked up on the host, frozen), the mixer (trained), lm_head (frozen).
-        # The embedding is either quantized or the original BF16 (both are dequantized to bf16 once)
-        emb_names = (PFX + "embed_tokens", "lm_head")
-        deq = {}
-        if PFX + "embed_tokens.weight_packed" not in W:
-            deq[PFX + "embed_tokens"] = W.get(PFX + "embed_tokens.weight").to(BF16)
-            emb_names = ("lm_head",)
-            log("student: embed_tokens BF16 (not quantized)")
-        for n in emb_names:
-            bits, gs, sym = largs[n]
-            shape = W.get(n + ".weight_shape").tolist()
-            q = QLin(shape[0], shape[1], bits, gs, W.get(n + ".weight_scale"), n)
-            q.packed = ct_codes_to_kernel(K, W.get(n + ".weight_packed"), bits, shape)
-            with torch.no_grad():
-                deq[n] = K.dq_forward(q.packed, q.zoff, q.scale(), q.cbits, gs, shape[1], out_dtype=BF16)
-            del q
+        # 3) outside the layers: the embedding (looked up on the host, frozen), the mixer (trained), lm_head (frozen)
+        deq = head_and_embed(W, largs, K)
         self.embed = deq[PFX + "embed_tokens"].cpu()
-        self.head = deq["lm_head"]
+        self.head = deq["lm_head"].to(DEV)
         del deq
         with torch.device("meta"):
             mixer = M.Qwen4ExpTextGatedResidual(tcfg, use_combine=False)
