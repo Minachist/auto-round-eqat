@@ -421,6 +421,7 @@ def monkey_patch_transformers():
     _patch_rotary_embedding_init_for_legacy_remote_code()
     _patch_nvfp4_quantizers()
     _patch_qwen4_exp_qsa_indexer()
+    _register_mistral_large5()
     if parsed_version >= version.parse("4.56.0"):
         _patch_classmethod_kwargs(transformers.AutoModelForCausalLM, "from_pretrained", torch_dtype="dtype")
     else:
@@ -439,6 +440,13 @@ def _patch_qwen4_exp_qsa_indexer():
 
     if patch_qwen4_exp_indexer():
         logger.debug("Applied vectorized QSA indexer patch for Qwen4-Exp.")
+
+
+def _register_mistral_large5():
+    """Register standalone PyTorch Mistral 5 (NemoChonk) modeling with Transformers Auto*."""
+    from auto_round.modeling.mistral_large5 import register_mistral_large5
+
+    register_mistral_large5()
 
 
 _NVFP4_E5M3_FORMATS = ("nvfp4-e5m3-pack-quantized", "nvfp4-e5m3-gs-pack-quantized")

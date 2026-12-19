@@ -51,6 +51,10 @@ def refine_and_save(model: str, config: E2EQPConfig, output_dir: str | None = No
         from auto_round.algorithms.quantization.e2e_qp.qwen4_moe import train_scales_qwen4
 
         return train_scales_qwen4(resolve_defaults(config, "qwen4_moe"), ckpt, output_dir)
+    if model_type == "mistral_large5":
+        from auto_round.algorithms.quantization.e2e_qp.mistral_large5 import train_scales_ml5
+
+        return train_scales_ml5(resolve_defaults(config, "mistral_large5"), ckpt, output_dir)
     from auto_round.algorithms.quantization.e2e_qp.dense import train_scales
 
     return train_scales(resolve_defaults(config, "dense"), ckpt, output_dir)

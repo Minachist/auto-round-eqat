@@ -42,6 +42,10 @@ class SafetensorsIndex:
     def __init__(self, checkpoint_dir: str):
         self.checkpoint_dir = Path(checkpoint_dir)
         index_path = self.checkpoint_dir / "model.safetensors.index.json"
+        if not index_path.exists():
+            alt_index = self.checkpoint_dir / "consolidated.safetensors.index.json"
+            if alt_index.exists():
+                index_path = alt_index
         if index_path.exists():
             with open(index_path) as f:
                 # The shard names come from the checkpoint's own index, i.e. from the
@@ -224,6 +228,24 @@ def _model_types_for_dir(checkpoint_dir: str):
 def _index_model_type(index):
     model_types = _model_types_for_dir(str(getattr(index, "checkpoint_dir", None)))
     return model_types[0] if model_types else None
+
+
+@lru_cache(maxsize=8)
+def _ml5_mapper_for_dir(checkpoint_dir: str):
+    """Return a `MistralLarge5KeyMapper` if `checkpoint_dir` is a mistral_large5 checkpoint, else None."""
+    if "mistral_large5" not in _model_types_for_dir(checkpoint_dir):
+        return None
+    try:
+        with open(Path(checkpoint_dir) / "config.json") as f:
+            cfg = json.load(f)
+        pattern = cfg.get("hybrid_layer_pattern")
+        if not pattern:
+            return None
+        from auto_round.modeling.mistral_large5 import MistralLarge5KeyMapper
+
+        return MistralLarge5KeyMapper(pattern)
+    except OSError:
+        return None
 
 
 def _index_model_types(index):
@@ -984,6 +1006,56 @@ def materialize_module(module: nn.Module, module_name: str, index: SafetensorsIn
                 return torch.cat([read[name] for name in source_names], dim=dim).contiguous()
         return None
 
+    ml5_mapper = _ml5_mapper_for_dir(str(getattr(index, "checkpoint_dir", "")))
+    if ml5_mapper is not None:
+        from auto_round.modeling.mistral_large5 import dequantize_mxfp4_e8m0
+
+        ml5_plain: list[tuple[str, str, torch.dtype]] = []
+        ml5_mxfp4: list[tuple[str, str, str, torch.dtype]] = []
+        read_keys: list[str] = []
+        for name, tensor in list(module.named_parameters()) + list(module.named_buffers()):
+            if str(tensor.device) != "meta":
+                continue
+            full_name = f"{module_name}.{name}".replace(".orig_layer.", ".")
+            res = ml5_mapper.resolve(full_name)
+            if res is None:
+                logger.warning("No MistralLarge5 mapping for %s, leaving on meta", full_name)
+                continue
+            wk, sk = res
+            if not index.has_tensor(wk):
+                logger.warning("Missing MistralLarge5 tensor %s for %s", wk, full_name)
+                continue
+            if sk is not None and index.has_tensor(sk):
+                ml5_mxfp4.append((name, wk, sk, tensor.dtype))
+                read_keys.extend((wk, sk))
+            else:
+                ml5_plain.append((name, wk, tensor.dtype))
+                read_keys.append(wk)
+        if not read_keys:
+            return
+        raw_vals = index.read_tensors(read_keys, device=device)
+        for name, wk, declared_dtype in ml5_plain:
+            val = raw_vals.pop(wk)
+            target_dtype = (
+                val.dtype if (declared_dtype == torch.float32 and val.dtype != torch.float32) else declared_dtype
+            )
+            set_module_tensor_to_device(module, name, device, value=val, dtype=target_dtype)
+        deq_dev = (
+            torch.device("cuda", torch.cuda.current_device())
+            if str(device) == "cpu" and torch.cuda.is_available()
+            else device
+        )
+        for name, wk, sk, declared_dtype in ml5_mxfp4:
+            w_u8 = raw_vals.pop(wk)
+            s_u8 = raw_vals.pop(sk)
+            out_dtype = torch.bfloat16 if declared_dtype == torch.float32 else declared_dtype
+            if str(deq_dev) != str(device):
+                deq = dequantize_mxfp4_e8m0(w_u8.to(deq_dev), s_u8.to(deq_dev), out_dtype=out_dtype).to(device)
+            else:
+                deq = dequantize_mxfp4_e8m0(w_u8, s_u8, out_dtype=out_dtype)
+            set_module_tensor_to_device(module, name, device, value=deq, dtype=out_dtype)
+        return
+
     targets = []  # (param_name, full_checkpoint_name, declared_meta_dtype)
     fused_targets = []  # (param_name, sliced_value)
     buffer_names = {name for name, _ in module.named_buffers()}
@@ -1193,7 +1265,12 @@ def build_meta_model(model_name: str, trust_remote_code: bool = False, unfuse_mo
     # is stored under and both names become real together.
     if getattr(model.config, "tie_word_embeddings", False):
         model.tie_weights()
-    tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=trust_remote_code)
+    if getattr(config, "model_type", None) == "mistral_large5" and (Path(model_name) / "tekken.json").exists():
+        from auto_round.modeling.mistral_large5 import TekkenTokenizer
+
+        tokenizer = TekkenTokenizer.from_pretrained(model_name)
+    else:
+        tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=trust_remote_code)
     index = SafetensorsIndex(model_name)
     return model, tokenizer, index
 
@@ -1221,13 +1298,20 @@ def materialize_non_block_params(
     def _is_tied(name: str) -> bool:
         return name in tied_keys or any(name.startswith(key.rstrip("*")) for key in tied_keys if key.endswith("*"))
 
+    ml5_mapper = _ml5_mapper_for_dir(str(getattr(index, "checkpoint_dir", "")))
     targets = []  # (param_name, full_checkpoint_name)
     deferred_tied = []
     for name, tensor in list(model.named_parameters()) + list(model.named_buffers()):
         if str(tensor.device) != "meta" or _in_block(name):
             continue
         full_name = name.replace(".orig_layer.", ".")
-        resolved_name = _resolve_checkpoint_name(index, full_name)
+        resolved_name = None
+        if ml5_mapper is not None:
+            res = ml5_mapper.resolve(full_name)
+            if res is not None and index.has_tensor(res[0]):
+                resolved_name = res[0]
+        if resolved_name is None:
+            resolved_name = _resolve_checkpoint_name(index, full_name)
         if resolved_name is None:
             assembled = _assemble_sharded_tensor(index, full_name, device)
             if assembled is not None:

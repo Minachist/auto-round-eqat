@@ -1,0 +1,7 @@
+{
+ ".*\\.mlp\\.experts\\.\\d+\\.(up_proj|down_proj)$": {
+  "bits": 3,
+  "group_size": 64,
+  "sym": true
+ }
+}

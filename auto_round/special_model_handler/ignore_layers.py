@@ -154,6 +154,22 @@ register_ignore_layers(
     ],
 )
 
+# mistral_large5 (NemoChonk): keep MoE router, latent bottleneck projections, DSA indexer,
+# and small GDP decay/beta projections in full precision by default.
+register_ignore_layers(
+    matchers=[
+        ModelTypeMatcher(r"mistral_large5", mode="full"),
+    ],
+    ignore_layers=[
+        "mlp.gate",
+        "routed_expert_down_proj",
+        "routed_expert_up_proj",
+        "self_attn.indexer",
+        "self_attn.w_decay",
+        "self_attn.w_beta",
+    ],
+)
+
 # Architecture-specific layer_config defaults, keyed by ``config.model_type``.
 # Nemotron-H Omni wrappers (Super VL, Bolt) keep their Mamba2 ``out_proj`` scales in
 # BF16; every other model, including plain ``nemotron_h``, keeps the caller's scale_dtype.

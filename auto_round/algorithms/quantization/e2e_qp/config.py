@@ -140,6 +140,14 @@ TRAINER_DEFAULTS = {
         "val_every": 24,
         "log_every": 10,
     },
+    "mistral_large5": {
+        "val_samples": 30,
+        "epochs": 1,
+        "accum": 9,
+        "loss_positions": "response",
+        "val_every": 24,
+        "log_every": 10,
+    },
 }
 
 

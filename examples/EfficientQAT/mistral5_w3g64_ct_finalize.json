@@ -1,0 +1,26 @@
+{
+ "prune_empty": true,
+ "rtn": {
+  "embed_tokens": {
+   "bits": 8,
+   "group_size": 128,
+   "sym": true
+  },
+  "lm_head": {
+   "bits": 8,
+   "group_size": 128,
+   "sym": true
+  }
+ },
+ "rename": {
+  "^(model\\.layers\\.\\d+\\.mlp\\.experts\\.\\d+)\\.up_proj\\.": "\\1.w1.",
+  "^(model\\.layers\\.\\d+\\.mlp\\.experts\\.\\d+)\\.down_proj\\.": "\\1.w2.",
+  "^(model\\.layers\\.\\d+\\.self_attn\\.[qkv]_conv1d)$": "\\1.weight"
+ },
+ "copy_files": [
+  "params.json",
+  "tekken.json",
+  "LICENSE.md"
+ ],
+ "restore_config": true
+}
