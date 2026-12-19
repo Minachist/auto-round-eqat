@@ -10,6 +10,8 @@ block_ap`), E2E-QP (`auto_round refine`) and the KL evaluation (`auto_round eval
 | `qwen4_moe_w4g64.sh` | Qwen4-35B-A3B (MoE) with a mixed allocation for one 24 GB GPU at serving time. |
 | `qwen4_moe_w4g64_layer_config.json` | The allocation of `qwen4_moe_w4g64.sh`: routed experts W4 g64, other linears W6 or W8, some layers BF16. |
 | `qwen4_moe_w4g64_ct_finalize.json` | The finishing steps after stage 1 writes the checkpoint (`--ct_finalize`). |
+| `mistral5_w3g64_layer_config.json` | Mistral 5 ([commands](../../docs/efficientqat.md#mistral-5)): routed experts W3 g64. |
+| `mistral5_w3g64_ct_finalize.json` | Mistral 5: the finishing steps, with the tensor names that vLLM loads. |
 
 Make the calibration and evaluation rows from different samples. For example, with one file of conversations:
 

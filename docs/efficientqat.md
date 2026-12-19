@@ -31,13 +31,15 @@ implementation is a new one on top of AutoRound's block pipeline. The main diffe
 
 * A CUDA GPU. Triton is needed for the fused kernels; without Triton the torch graphs run.
 * Qwen4-MoE models also need `tiktoken`, `flash-linear-attention` and `causal-conv1d` (see the
-  [README](../README.md#install)).
+  [README](../README.md#install)). Mistral 5 needs `tiktoken` and `flash-linear-attention`.
 * `compressed-tensors` for `refine` and `eval --kld_dataset`. Stage 1 must write a pack-quantized
   compressed-tensors checkpoint: `--format llm_compressor` with integer weights.
 * Stage 1 (`block_ap`) runs on the models that AutoRound tunes block by block. Stage 2 and the KL
   evaluation support these model types:
   * `qwen3_5` (dense Qwen3.5-style models with hybrid linear and full attention);
-  * `qwen4_moe` (Qwen4-MoE models such as Qwen4-35B-A3B, under `torchrun`).
+  * `qwen4_moe` (Qwen4-MoE models such as Qwen4-35B-A3B, under `torchrun`);
+  * `mistral_large5` (the text model of Mistral 5, such as NemoChonk-Nano-95B-A7B, under `torchrun` with at
+    least two GPUs).
 
   Other model types stop with `NotImplementedError` before a model is loaded.
 
@@ -52,7 +54,7 @@ Both stages read token IDs from files. Give the file to `--dataset`:
 * `rows_meta.json` (optional): `[{"len": ..., "prompt_len": ..., "id": ..., "group": ...}, ...]`, one entry
   per row. With prompt lengths, `refine --loss_positions response` and `eval --kld_dataset` use only the
   response positions.
-* `rows.npz` (Qwen4-MoE): `input_ids` `[N, L]`, `lengths` `[N]`, and optionally `prompt_lens`,
+* `rows.npz` (Qwen4-MoE and Mistral 5): `input_ids` `[N, L]`, `lengths` `[N]`, and optionally `prompt_lens`,
   `heldout` (for `refine --val_from_rows`), `ids` and `groups`.
 
 [`examples/EfficientQAT/make_token_rows.py`](../examples/EfficientQAT/make_token_rows.py) writes these files
@@ -121,15 +123,15 @@ checkpoint with the trained scales. `--output_dir` must not exist. The run also 
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--nsamples`, `--val_samples` | 128, 16 (Qwen4-MoE: 30) | Rows used, and rows held out of training. |
-| `--epochs`, `--max_steps` | 4 (Qwen4-MoE: 1) | Passes over the training rows; stop after this many updates. |
-| `--accum` | 8 (Qwen4-MoE: 9) | Rows per optimizer update, split over the ranks. |
+| `--nsamples`, `--val_samples` | 128, 16 (Qwen4-MoE, Mistral 5: 30) | Rows used, and rows held out of training. |
+| `--epochs`, `--max_steps` | 4 (Qwen4-MoE, Mistral 5: 1) | Passes over the training rows; stop after this many updates. |
+| `--accum` | 8 (Qwen4-MoE, Mistral 5: 9) | Rows per optimizer update, split over the ranks. |
 | `--lr` | `auto` | Learning rate of the scales. `auto` takes the lr of each bit width from a table. |
 | `--lr_bits` | | `BITS:LR[,...]`: the lr of these bit widths. |
 | `--mode` | `log` | Train the logarithm of the scale (`log`) or the scale itself (`abs`, lr 1e-5). |
 | `--adam_eps`, `--clip_grad`, `--min_lr_factor` | 1e-8, 1.0, 20 | AdamW eps, maximum gradient norm, and the end of the cosine schedule. |
 | `--select` | `last` | Keep the last update's scales, or those with the lowest held-out KL (`best`). |
-| `--loss_positions` | `all` (Qwen4-MoE: `response`) | The positions in the KL. `response` needs prompt lengths. |
+| `--loss_positions` | `all` (Qwen4-MoE, Mistral 5: `response`) | The positions in the KL. `response` needs prompt lengths. |
 | `--teacher` | `ram` | Where the teacher's hidden states come from: computed once and kept in host memory (`ram`, one GPU), the BF16 model on each GPU (`online`), or its layers streamed from host memory (`stream`). |
 | `--teacher_cache` | | A directory for an int8 cache of the teacher's states. Later runs on the same rows and model use it again. |
 | `--student_from_ct`, `--embed_on_host`, `--ckpt_layers` | | Build the student from the checkpoint alone; keep its embeddings in host memory; recompute the activations of the first N layers (`all` by default) in the backward pass. |
@@ -148,8 +150,8 @@ python -m auto_round eval out/s2 --ref_model Qwen/Qwen3.5-4B \
 The reference model runs first and keeps the hidden states that its head reads. Then the quantized checkpoint
 replaces it, so the two models are never in memory together. `--kld_cache DIR` keeps the reference states for
 later runs. For each dataset the report gives the mean KL per token and per row, quantiles, top-1 agreement and
-the NLL of both models. Use `--device_map` to put a large dense model on several GPUs. Qwen4-MoE runs under
-`torchrun`.
+the NLL of both models. Use `--device_map` to put a large dense model on several GPUs. Qwen4-MoE and Mistral 5
+run under `torchrun` and need `--kld_cache`.
 
 ## Memory
 
@@ -182,7 +184,7 @@ with an out-of-memory error.
 
 Start both stages with `torchrun --nproc_per_node=<GPUs>`. Each rank holds a share of the calibration rows,
 and rank 0 writes the checkpoint. With MoE expert parallelism (Block-AP on MoE blocks, and `refine` on
-Qwen4-MoE), the rows of a step and `--bap_val` must be multiples of the number of ranks. `AR_RESUME_DIR` is
+Qwen4-MoE and Mistral 5), the rows of a step and `--bap_val` must be multiples of the number of ranks. `AR_RESUME_DIR` is
 not supported with data parallel.
 
 NCCL can sum the gradients in a different order from one run to the next, so two runs on several GPUs are not
@@ -200,6 +202,45 @@ Qwen4-35B-A3B on three 24 GB GPUs:
 * `--ct_finalize` finishes the checkpoint after it is written: RTN of `lm_head`, the PLE n-gram shards and
   the MTP weights copied from the original model, and the tokenizer files.
 * `refine` reads a `.npz` and keeps the held-out rows that it marks (`--val_from_rows`).
+
+## Mistral 5
+
+Only the text model is quantized. The vision encoder and the MTP layers are not in the output.
+
+Mistral publishes the model in its own format (`params.json`, `consolidated-*.safetensors`). AutoRound also needs a
+`config.json` in that directory. Write it once:
+
+```python
+from auto_round.modeling.mistral_large5 import MistralLarge5Config
+
+MistralLarge5Config.from_mistral_params("NemoChonk/params.json").save_pretrained("NemoChonk")
+```
+
+The published routed experts are in MXFP4. They are converted to BF16 when they are read, and that is the reference
+for both stages and for the evaluation. Routed experts W3 g64, other linears W8 g128, on three 24 GB GPUs:
+
+```bash
+AR_DISK_STREAM_MODEL=1 AR_BAP_DDP_MICRO=1 AR_IMMEDIATE_PACK_OUTSIDE=1 USE_HUB_KERNELS=0 \
+torchrun --nproc_per_node=3 -m auto_round quantize NemoChonk \
+    --alg_configs block_ap --scheme W8A16 --group_size 128 \
+    --layer_config "$(cat examples/EfficientQAT/mistral5_w3g64_layer_config.json)" \
+    --dataset calib-s1.npz --nsamples 2592 --seqlen 4096 --batch_size 1 --gradient_accumulate_steps 9 \
+    --bap_epochs 3 --bap_param relative --bap_adam_state_dtype bf16 --low_gpu_mem_usage --pool_int8 \
+    --disable_torch_compile --tensor_parallel 1 --format llm_compressor --max_shard_size 1GB \
+    --ct_finalize examples/EfficientQAT/mistral5_w3g64_ct_finalize.json --output_dir out/s1
+```
+
+Keep the `rename` step of that `--ct_finalize` file. It gives the routed experts and the convolutions the names that
+vLLM loads (`w1` and `w2` in place of `up_proj` and `down_proj`). vLLM can skip tensors with other names without an
+error, and then the output of the model is wrong. `refine` and `eval --kld_dataset` read both spellings, and `refine`
+keeps the names of its input. To rename a checkpoint that was written without this step:
+
+```bash
+python -m auto_round.export.formats.compressed_tensors.finalize --src old --out new --source NemoChonk \
+    --config examples/EfficientQAT/mistral5_w3g64_ct_finalize.json
+```
+
+The file also quantizes `embed_tokens` and `lm_head`. The vLLM build must support that for this model.
 
 ## Citation
 

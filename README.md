@@ -15,7 +15,7 @@ The fork adds:
   in int8 or in files.
 * `--ct_finalize`: finishing steps for compressed-tensors exports.
 
-Stage 2 and the KL evaluation support `qwen3_5` (dense Qwen3.5-style models) and `qwen4_moe` (Qwen4-MoE models such as Qwen4-35B-A3B).
+Stage 2 and the KL evaluation support `qwen3_5` (dense Qwen3.5-style models), `qwen4_moe` (Qwen4-MoE models such as Qwen4-35B-A3B) and `mistral_large5` (the text model of Mistral 5, such as NemoChonk-Nano-95B-A7B).
 
 ## Install
 
@@ -39,6 +39,9 @@ pip install tiktoken flash-linear-attention causal-conv1d
   toolkit (`nvcc`) must be installed. The build can take more than 10 minutes.
 
 Give the model as it is published: its model type must be `qwen4_moe`.
+
+Mistral 5 (`mistral_large5`) needs `tiktoken` and `flash-linear-attention`. Read
+[its section](docs/efficientqat.md#mistral-5) first: the published directory has no `config.json`.
 
 ## Usage
 
