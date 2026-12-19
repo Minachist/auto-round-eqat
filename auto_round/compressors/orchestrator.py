@@ -734,7 +734,18 @@ class CompressionOrchestrator(BaseOrchestrator):
             result = self._quantize_data_driven()
         if device_manager.is_tensor_parallel:
             device_manager.log_memory_summary()
+        if not self._export_follows:
+            self._discard_resume_state()
         return result
+
+    def _discard_resume_state(self) -> None:
+        """Remove the resume state of a finished run, so that the next run starts from block 0."""
+        if self._resume_states is None:
+            return
+        for resume_state in self._resume_states:
+            resume_state.clear()
+        self._resume_states = None
+        self._offloader.discard_resume_files()
 
     @torch.no_grad()
     def _quantize_zero_shot(self) -> tuple[torch.nn.Module, dict[str, Any]]:
@@ -1066,20 +1077,10 @@ class CompressionOrchestrator(BaseOrchestrator):
             self.model_context.quantized = True
             return self.model_context.model, self.layer_config
 
-        if resume_states is not None:
-            if self.compress_context.is_immediate_saving:
-                # Don't clear resume state yet when exporting to shards --
-                # a crash in the save/export step that follows this method
-                # returning (config writing, tokenizer copy, format-specific
-                # global packing pass) would otherwise force a full
-                # re-tune from block 0 on the next attempt, even though
-                # every block's weights are already correctly flushed to
-                # disk. quantize_and_save() clears these once
-                # save_quantized() actually succeeds.
-                self._resume_states = resume_states
-            else:
-                for rs in resume_states:
-                    rs.clear()
+        # Do not clear the resume state here: a crash in the steps that follow (packing pass, layers outside the
+        # blocks, config and tokenizer writing) would otherwise force a full re-tune from block 0 on the next
+        # attempt, although every tuned block is on disk. quantize() or quantize_and_save() clears it at its end.
+        self._resume_states = resume_states
 
         pbar.set_description("Quantizing done")
         pbar.close()
@@ -1089,27 +1090,12 @@ class CompressionOrchestrator(BaseOrchestrator):
         if runner is not None:
             runner.pool_placement = None
         if self.compress_context.low_cpu_mem_usage:
-            if envs.AR_RESUME_DIR and not self.compress_context.is_immediate_saving:
-                # `reload(names=None)` only reloads names in
-                # `self._offloader._saved` -- populated by THIS process's own
-                # offload() calls. A resumed process never touches blocks it
-                # skipped via ResumeState (they're left exactly as the meta
-                # skeleton started), so they'd never be in `_saved` and would
-                # stay meta in the returned model. Request every block
-                # explicitly so _reload()'s discovery check (see offload.py)
-                # gets a chance to pull each skipped block's real quantized
-                # weights back from a prior crashed process's offload dir.
-                #
-                # Skipped entirely under is_immediate_saving: ShardWriter has
-                # already flushed every block's packed weights to disk (both
-                # this run's and, via its own discovery, a prior crashed run's),
-                # and the `shard_writer.write(is_finalize=True)` call right
-                # below would treat any block reloaded back to real memory here
-                # as newly-dirty and re-emit its raw, unpacked weight tensor
-                # alongside the already-packed one.
-                self._offloader.reload(self.model_context.model, flatten_list(all_blocks))
-                self._offloader._cleanup_tempdir()
-            elif not self.compress_context.is_immediate_saving and not self._drop_done_blocks():
+            # Under AR_RESUME_DIR this includes the blocks that an earlier process tuned (see bind_resume_blocks).
+            # Skipped under is_immediate_saving: ShardWriter has already flushed every block's packed weights to
+            # disk (this run's and, via its own discovery, a prior crashed run's), and the
+            # `shard_writer.write(is_finalize=True)` call below would treat a block that is back in memory as newly
+            # dirty and write its raw, unpacked weights next to the packed ones.
+            if not self.compress_context.is_immediate_saving and not self._drop_done_blocks():
                 self._offloader.reload(self.model_context.model)
         self._quantize_layers_outside_blocks(layer_names, all_inputs, token_ids=input_ids_cache)
 

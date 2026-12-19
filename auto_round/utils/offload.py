@@ -135,9 +135,9 @@ def _load_state_dict_into_module(state_dict: dict, module: torch.nn.Module, keep
     block with wrappers (activation quantization keeps them until the export)
     while *module* has none, as in a resumed process.
 
-    With *keep_saved_dtype*, a parameter that is still on meta takes the dtype of
-    the saved tensor, not the dtype of the meta skeleton. This is for files that
-    the offloader wrote: their dtype is the one the block had in memory.
+    With *keep_saved_dtype*, a parameter takes the dtype of the saved tensor, not
+    the dtype it has in *module*. This is for a block that an earlier process
+    tuned: the file has the dtype that the block is exported with.
     """
     extra_attrs = {
         key[len(_EXTRA_ATTR_KEY_PREFIX) :]: state_dict.pop(key)
@@ -169,7 +169,7 @@ def _load_state_dict_into_module(state_dict: dict, module: torch.nn.Module, keep
                 # silently discard the just-read real data).
                 on_meta = old_param.device.type == "meta"
                 target_device = "cpu" if on_meta else old_param.device
-                target_dtype = param.dtype if on_meta and keep_saved_dtype else old_param.dtype
+                target_dtype = param.dtype if keep_saved_dtype else old_param.dtype
                 param = param.to(dtype=target_dtype, device=target_device)
                 setattr(target, param_name, torch.nn.Parameter(param, requires_grad=old_param.requires_grad))
             else:
@@ -471,8 +471,10 @@ class OffloadManager:
         # Disk state (offload mode)
         self._tempdir: str | None = None
         self._saved: dict[str, dict] = {}  # name -> {"save_path": str}
-        self._allowed_resume_names: set[str] | None = None
-        self._resume_signature: str | None = None
+        # Set by `bind_resume_blocks`: where the tuned blocks go under AR_RESUME_DIR. The next process needs these
+        # files, so only `discard_resume_files` removes them. The temp dir above belongs to this process alone.
+        self._resume_dir: str | None = None
+        self._resumed_names: set[str] = set()
 
         # Cached weight map for clean mode (avoids repeated disk I/O)
         self._weight_map: dict[str, str] | None = None
@@ -620,7 +622,7 @@ class OffloadManager:
         required_bytes = int(total_bytes * 1.2)
         from auto_round import envs
 
-        target_dir = self._explicit_offload_dir or os.path.join(envs.AR_WORK_SPACE, "offload")
+        target_dir = self._resume_dir or self._explicit_offload_dir or os.path.join(envs.AR_WORK_SPACE, "offload")
         os.makedirs(target_dir, exist_ok=True)
         free_bytes = shutil.disk_usage(target_dir).free
         if free_bytes < required_bytes:
@@ -701,29 +703,6 @@ class OffloadManager:
         model_dir = self._get_checkpoint_dir(model)
         if self.mode == "offload":
             if name not in self._saved:
-                # Before falling back to the
-                # original checkpoint, check whether a *prior process* already
-                # offloaded this block to the deterministic resume directory
-                # (see _ensure_dir()) -- this is what makes bare in-memory
-                # .quantize() resumability actually work: a resumed process's
-                # self._saved starts empty (it's an in-memory dict, not
-                # persisted), so without this check it would always look like
-                # nothing was ever offloaded, even when a crashed prior
-                # process's real work is sitting right there on disk.
-                from auto_round import envs
-
-                can_discover = (self._allowed_resume_names is not None and name in self._allowed_resume_names) or (
-                    self._allowed_resume_names is None and model_dir is None
-                )
-                if envs.AR_RESUME_DIR and can_discover:
-                    safe_name = name.replace(".", "_")
-                    candidate_path = os.path.join(self._ensure_dir(), f"{safe_name}.safetensors")
-                    if os.path.exists(candidate_path):
-                        self._saved[name] = {"save_path": candidate_path}
-                        self._load_from_disk(name, module)
-                        if not self.retain_saved_entries:
-                            self._remove_saved_entry(name)
-                        return
                 # This block was never actually offloaded with real data
                 # (either it's still on meta, or `_save_to_disk` found nothing
                 # real to save), which happens when the model started as a
@@ -888,9 +867,9 @@ class OffloadManager:
                 self.reload(self._model_ref)
             except Exception as e:
                 logger.warning(f"OffloadManager: auto-reload during cleanup failed: {e}")
-        # Under AR_RESUME_DIR, process exit / GC after a crash must leave the
-        # deterministic resume directory intact for the next process to adopt.
-        if not (_from_del and envs.AR_RESUME_DIR):
+        # An explicit directory under AR_RESUME_DIR is resume state of its owner
+        # (GGUF staging): process exit / GC after a crash must leave it intact.
+        if not (_from_del and envs.AR_RESUME_DIR and self._explicit_offload_dir is not None):
             self._cleanup_tempdir()
         self._saved = {}
         self._current_loaded = None
@@ -934,6 +913,8 @@ class OffloadManager:
     # ------------------------------------------------------------------
 
     def _ensure_dir(self) -> str:
+        if self._resume_dir is not None:
+            return self._resume_dir
         if self._tempdir is None:
             from auto_round import envs
 
@@ -943,23 +924,7 @@ class OffloadManager:
             else:
                 base_dir = os.path.join(envs.AR_WORK_SPACE, "offload")
                 os.makedirs(base_dir, exist_ok=True)
-                if envs.AR_RESUME_DIR:
-                    # A fresh tempfile.mkdtemp()
-                    # directory is unique to this process and can never be found
-                    # again by a resumed run in a new process -- that's the whole
-                    # reason bare in-memory .quantize() (no format=) resumability
-                    # didn't actually work: ResumeState correctly skipped
-                    # re-tuning already-done blocks, but their quantized weights,
-                    # offloaded here, were unreachable from the resumed process,
-                    # leaving those blocks on meta in the returned model. Use a
-                    # stable, deterministic path instead whenever AR_RESUME_DIR is
-                    # set, so a resumed process's OffloadManager can find (see
-                    # _reload()'s discovery check below) and reuse what a prior
-                    # crashed process already saved here.
-                    self._tempdir = os.path.join(base_dir, f"{self._prefix}_resume")
-                    os.makedirs(self._tempdir, exist_ok=True)
-                else:
-                    self._tempdir = tempfile.mkdtemp(prefix=f"{self._prefix}_", dir=base_dir)
+                self._tempdir = tempfile.mkdtemp(prefix=f"{self._prefix}_", dir=base_dir)
             logger.info(f"OffloadManager ({self._prefix}): tempdir = {self._tempdir}")
         return self._tempdir
 
@@ -978,17 +943,23 @@ class OffloadManager:
             raise
 
     def bind_resume_blocks(self, run_signature: str, completed_blocks: set[str]) -> set[str]:
-        """Validate persisted resume offload files against ``run_signature`` and ``completed_blocks``.
+        """Offload to ``AR_RESUME_DIR`` from now on, and adopt the blocks that an earlier process finished.
 
-        Stale files from a previous incompatible run (or unconfirmed blocks) are removed
-        so ``_reload`` only discovers blocks verified by the current ``ResumeState``.
+        The files of an earlier process are validated against ``run_signature`` and ``completed_blocks``. Stale files
+        from a previous incompatible run (or unconfirmed blocks) are removed. ``reload`` reads an adopted block from
+        its file there, also when this process has offloaded the original weights of the block to its temp directory.
+
+        The directory is under ``AR_RESUME_DIR``, not ``AR_WORK_SPACE``: runs with different resume directories can
+        share a work space without removing the blocks of each other.
         """
-        self._resume_signature = run_signature
+        self._resumed_names = set()
         if not self.enabled or self.mode != "offload":
-            self._allowed_resume_names = set()
             return set()
 
-        tmpdir = self._ensure_dir()
+        from auto_round import envs
+
+        self._resume_dir = os.path.join(os.path.abspath(envs.AR_RESUME_DIR), "offload", self._prefix)
+        tmpdir = self._resume_dir
         meta_path = os.path.join(tmpdir, _RESUME_META_FILENAME)
 
         def _reset_clean() -> set[str]:
@@ -1004,7 +975,6 @@ class OffloadManager:
                         pass
             os.makedirs(tmpdir, exist_ok=True)
             self._write_resume_meta(tmpdir, run_signature)
-            self._allowed_resume_names = set()
             return set()
 
         if not completed_blocks or not os.path.isfile(meta_path):
@@ -1052,8 +1022,20 @@ class OffloadManager:
                 except OSError:
                     pass
 
-        self._allowed_resume_names = set(found)
+        for name in found:
+            self._remove_saved_entry(name)
+            self._saved[name] = {"save_path": os.path.join(tmpdir, f"{name.replace('.', '_')}.safetensors")}
+        self._resumed_names = set(found)
         return set(found)
+
+    def discard_resume_files(self) -> None:
+        """Remove the blocks under ``AR_RESUME_DIR``. Call this when no later process can need them."""
+        if self._resume_dir is None:
+            return
+        self._remove_dir(self._resume_dir)
+        self._saved = {name: meta for name, meta in self._saved.items() if os.path.exists(meta["save_path"])}
+        self._resume_dir = None
+        self._resumed_names = set()
 
     def _save_to_disk(self, name: str, module: torch.nn.Module) -> None:
         tmpdir = self._ensure_dir()
@@ -1123,10 +1105,6 @@ class OffloadManager:
             os.replace(tmp_path, save_path)
             tmp_path = None
             self._saved[name] = {"save_path": save_path}
-            if self._resume_signature is not None:
-                meta_path = os.path.join(tmpdir, _RESUME_META_FILENAME)
-                if not os.path.isfile(meta_path):
-                    self._write_resume_meta(tmpdir, self._resume_signature)
             state_dict.clear()
         except Exception as e:
             if tmp_path and os.path.exists(tmp_path):
@@ -1162,26 +1140,28 @@ class OffloadManager:
                 state_dict[key] = tensor.clone()
                 del tensor
             saved_names = {key.replace("orig_layer.", "") for key in state_dict}
-            _load_state_dict_into_module(state_dict, module, keep_saved_dtype=True)
+            resumed = name in self._resumed_names
+            _load_state_dict_into_module(state_dict, module, keep_saved_dtype=resumed)
             _load_extra_scalars_into_module(file_metadata, module)
-            if name in (self._allowed_resume_names or ()):
+            if resumed:
                 # An export takes a model with meta tensors for one whose shards are already written.
                 names = {key.replace("orig_layer.", ""): tensor for key, tensor in module.state_dict().items()}
                 lost = [key for key in sorted(saved_names & names.keys()) if names[key].device.type == "meta"]
                 if lost:
                     raise RuntimeError(f"{len(lost)} saved tensors were not restored, e.g. {lost[0]}")
         except Exception as e:
-            if name in (self._allowed_resume_names or ()):
+            if name in self._resumed_names:
                 # An earlier process tuned this block. If it stays empty, the export writes garbage.
                 raise RuntimeError(f"OffloadManager: failed to load the resumed block {name} from {save_path}") from e
             logger.warning(f"OffloadManager: failed to load {name}: {e}")
 
     def _remove_saved_entry(self, name: str) -> None:
-        """Remove a single saved entry and its temp file; clean tempdir if empty."""
+        """Remove a single saved entry and its temp file (a resume file stays); clean tempdir if empty."""
         meta = self._saved.pop(name, None)
         if meta:
             path = meta.get("save_path")
-            if path and os.path.exists(path):
+            in_resume_dir = self._resume_dir is not None and os.path.dirname(path or "") == self._resume_dir
+            if path and not in_resume_dir and os.path.exists(path):
                 try:
                     os.remove(path)
                 except Exception as e:
@@ -1191,19 +1171,23 @@ class OffloadManager:
 
     def _cleanup_tempdir(self) -> None:
         """Remove the temp directory if it exists."""
-        if self._tempdir and os.path.isdir(self._tempdir):
-            parent = os.path.dirname(self._tempdir)
-            try:
-                shutil.rmtree(self._tempdir)
-            except Exception as e:
-                logger.warning(f"OffloadManager: cleanup failed for {self._tempdir}: {e}")
-            # Remove the parent offload/ directory if it is now empty
-            if parent and os.path.isdir(parent):
-                try:
-                    os.rmdir(parent)
-                except OSError:
-                    pass  # not empty or already removed
+        if self._tempdir:
+            self._remove_dir(self._tempdir)
         self._tempdir = None
+
+    @staticmethod
+    def _remove_dir(path: str) -> None:
+        if not os.path.isdir(path):
+            return
+        try:
+            shutil.rmtree(path)
+        except Exception as e:
+            logger.warning(f"OffloadManager: cleanup failed for {path}: {e}")
+        # Remove the parent offload/ directory if it is now empty
+        try:
+            os.rmdir(os.path.dirname(path))
+        except OSError:
+            pass  # not empty or already removed
 
     # ------------------------------------------------------------------
     # Internal: clearing

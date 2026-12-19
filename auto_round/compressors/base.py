@@ -539,11 +539,11 @@ class BaseOrchestrator:
             parallel_policy=parallel_policy,
         )
         self.shard_writer = None
-        # Resumability state deferred from Orchestrator._quantize_data_driven() until
-        # quantize_and_save()'s save_quantized() call actually succeeds; see the
-        # comment in quantize() near "is_immediate_saving" for why clearing is
-        # deferred.
+        # Resumability state of the run, set by Orchestrator._quantize_data_driven() and cleared by
+        # _discard_resume_state(): at the end of quantize(), or, when quantize_and_save() called it, only
+        # after save_quantized() has succeeded.
         self._resume_states = None
+        self._export_follows = False
 
         # Flag for post_init idempotency.  Set to False here so post_init() can be called
         # either via quantize_and_save() (preferred, outside inference_mode) or directly
@@ -2441,6 +2441,7 @@ class BaseOrchestrator:
         kwargs.pop("inplace", None)
 
         # Perform model quantization
+        self._export_follows = True  # keep the resume state until the export is done
         # IMPORTANT: post_init() must run outside any @torch.inference_mode() context
         # because AutoScheme's delta-loss selection requires gradient tracking.
         self.post_init()
@@ -2491,12 +2492,9 @@ class BaseOrchestrator:
         device_manager.log_memory_summary()
 
         # Only now -- after the full export (packing pass, config/tokenizer
-        # writes) has actually succeeded -- is it safe to drop the resume
-        # manifest. See the deferral comment in Orchestrator._quantize_data_driven().
-        if self._resume_states:
-            for rs in self._resume_states:
-                rs.clear()
-            self._resume_states = None
+        # writes) has actually succeeded -- is it safe to drop the resume state.
+        self._discard_resume_state()
+        self._export_follows = False
 
         return model, folders
 

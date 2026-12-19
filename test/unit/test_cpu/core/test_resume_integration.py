@@ -273,10 +273,13 @@ class TestResumeIntegration:
     @pytest.mark.parametrize("scheme", ["W4A16", "MXFP4"])
     def test_resume_exports_llm_compressor(self, tiny_opt_model_path, tmp_path, scheme, inplace):
         """Blocks of an earlier process have no ``scale`` in memory: packed ones stay on meta, offloaded ones come
-        back from disk. Both exports must match an uninterrupted run, config included."""
+        back from disk. Both exports must match an uninterrupted run, config included, also when an earlier attempt
+        failed in the export itself."""
         import json
 
         from safetensors.torch import load_file
+
+        from auto_round.compressors.base import BaseOrchestrator
 
         pytest.importorskip("compressed_tensors")
         model_path = tiny_opt_model_path
@@ -328,7 +331,23 @@ class TestResumeIntegration:
             pytest.raises(RuntimeError, match="simulated crash"),
         ):
             run(tmp_path / "resumed")
-        resumed, resumed_config = run(tmp_path / "resumed")
+
+        tuned = []
+
+        def record_block(self, block_name, *args, **kwargs):
+            original_mark(self, block_name, *args, **kwargs)
+            tuned.append(block_name)
+
+        with mock.patch.object(ResumeState, "mark_block_done", record_block):
+            with (
+                mock.patch.object(BaseOrchestrator, "save_quantized", side_effect=RuntimeError("export failure")),
+                pytest.raises(RuntimeError, match="export failure"),
+            ):
+                run(tmp_path / "resumed")
+            assert tuned == ["model.decoder.layers.1"]
+            resumed, resumed_config = run(tmp_path / "resumed")
+            assert tuned == ["model.decoder.layers.1"], "a failed export must not discard the tuned blocks"
+        assert not [name for _, _, files in os.walk(tmp_path / "resume") for name in files]
 
         assert resumed_config == reference_config
         assert resumed.keys() == reference.keys()

@@ -394,7 +394,7 @@ AR_DISABLE_CROSS_DEVICE_SEARCH=1 python -m auto_round --model ... --iters 0
 ```
 
 ### AR_RESUME_DIR
-- **Description**: When set to a directory path, the per-block tuning loop checkpoints its progress there after each completed block, and resumes from the first not-yet-completed block on a fresh run against the same directory -- instead of restarting the whole tuning pass from block 0 after a crash or kill.
+- **Description**: When set to a directory path, the per-block tuning loop checkpoints its progress there after each completed block, and resumes from the first not-yet-completed block on a fresh run against the same directory -- instead of restarting the whole tuning pass from block 0 after a crash or kill. With `low_cpu_mem_usage` and no immediate saving, the tuned blocks are kept in `offload/` in this directory, so it needs free space for the whole model. The state is removed when the export has succeeded; after a failed export, a new run goes straight to the export. Use one directory per run: a run with a different model, scheme or dataset discards the state it finds. Not supported together with data parallel.
 - **Default**: unset (no resumability)
 - **Valid Values**: any writable directory path
 - **Usage**: Set this for long-running quantization jobs on large checkpoints where a mid-run crash would otherwise be expensive to restart from scratch.

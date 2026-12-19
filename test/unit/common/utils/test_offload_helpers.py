@@ -549,10 +549,9 @@ class TestOffloadQuantExtraAttrsAndCustomDir:
         with pytest.raises(RuntimeError, match="failed to load the resumed block 0"):
             resumed.reload(model, "0")
 
-    def test_gc_does_not_delete_resume_offload_files(self, tmp_path, monkeypatch):
+    def test_only_discard_removes_resume_offload_files(self, tmp_path, monkeypatch):
         import gc
 
-        from auto_round import envs
         from auto_round.utils.offload import OffloadManager
 
         monkeypatch.setenv("AR_WORK_SPACE", str(tmp_path / "ws"))
@@ -560,8 +559,9 @@ class TestOffloadQuantExtraAttrsAndCustomDir:
 
         model = nn.Sequential(nn.Linear(4, 4))
         mgr = OffloadManager(mode="offload", offload_dir_prefix="compressor")
+        mgr.bind_resume_blocks("sig", set())
         mgr.offload(model, "0")
-        saved_file = tmp_path / "ws" / "offload" / "compressor_resume" / "0.safetensors"
+        saved_file = tmp_path / "resume" / "offload" / "compressor" / "0.safetensors"
         assert saved_file.is_file()
 
         # Simulate crash unwind / GC of the first process's OffloadManager
@@ -569,12 +569,62 @@ class TestOffloadQuantExtraAttrsAndCustomDir:
         gc.collect()
         assert saved_file.is_file(), "__del__ must not wipe resume offload files needed by the next process"
 
-        # A fresh process's OffloadManager can discover, reload, and explicitly clean up
+        # A fresh process's OffloadManager can adopt and reload the block. The file must outlive the reload: the
+        # export that follows can still fail.
         mgr2 = OffloadManager(mode="offload", offload_dir_prefix="compressor")
+        assert mgr2.bind_resume_blocks("sig", {"0"}) == {"0"}
         mgr2.reload(model, "0")
         assert model[0].weight.numel() == 16
         mgr2.cleanup()
-        assert not saved_file.exists()
+        assert saved_file.is_file()
+        mgr2.discard_resume_files()
+        assert not (tmp_path / "resume" / "offload").exists()
+
+    def test_resumed_block_wins_over_original_weights_offloaded_before_it(self, tmp_path, monkeypatch):
+        """A run that parks the original weights of every block before the tuning starts must not replace, or remove,
+        the tuned blocks of an earlier process."""
+        from auto_round.utils.offload import OffloadManager
+
+        monkeypatch.setenv("AR_WORK_SPACE", str(tmp_path / "ws"))
+        monkeypatch.setenv("AR_RESUME_DIR", str(tmp_path / "resume"))
+
+        def build(value):
+            model = nn.Sequential(nn.Linear(4, 4, bias=False), nn.Linear(4, 4, bias=False))
+            for layer in model:
+                layer.weight.data.fill_(value)
+            return model
+
+        first = build(1.0)
+        mgr = OffloadManager(mode="offload", offload_dir_prefix="compressor")
+        mgr(first, ["0", "1"])
+        mgr.bind_resume_blocks("sig", set())
+        mgr.reload(first, "0")
+        torch.testing.assert_close(first[0].weight, torch.full((4, 4), 1.0))
+        first[0].weight.data.fill_(9.0)  # tuned
+        mgr(first, "0", overwrite=True)
+        del mgr
+
+        second = build(1.0)
+        resumed = OffloadManager(mode="offload", offload_dir_prefix="compressor")
+        resumed(second, ["0", "1"])
+        assert resumed.bind_resume_blocks("sig", {"0"}) == {"0"}
+        resumed.reload(second)
+        torch.testing.assert_close(second[0].weight, torch.full((4, 4), 9.0))
+        torch.testing.assert_close(second[1].weight, torch.full((4, 4), 1.0))
+
+    def test_runs_that_share_a_work_space_keep_their_resume_files(self, tmp_path, monkeypatch):
+        from auto_round.utils.offload import OffloadManager
+
+        monkeypatch.setenv("AR_WORK_SPACE", str(tmp_path / "ws"))
+        for run in ("a", "b"):
+            monkeypatch.setenv("AR_RESUME_DIR", str(tmp_path / run))
+            mgr = OffloadManager(mode="offload", offload_dir_prefix="compressor")
+            mgr.bind_resume_blocks(f"sig_{run}", set())
+            mgr.offload(nn.Sequential(nn.Linear(4, 4)), "0")
+            del mgr
+        monkeypatch.setenv("AR_RESUME_DIR", str(tmp_path / "a"))
+        mgr = OffloadManager(mode="offload", offload_dir_prefix="compressor")
+        assert mgr.bind_resume_blocks("sig_a", {"0"}) == {"0"}
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA device")
     def test_load_state_dict_moves_extra_attrs_to_target_parameter_device(self):
@@ -645,7 +695,7 @@ class TestOffloadQuantExtraAttrsAndCustomDir:
         mgr1 = OffloadManager(mode="offload", model_dir=str(model_dir), offload_dir_prefix="compressor")
         mgr1.bind_resume_blocks("sig_a", set())
         mgr1.offload(m1, "0")
-        saved_file = tmp_path / "ws" / "offload" / "compressor_resume" / "0.safetensors"
+        saved_file = tmp_path / "resume" / "offload" / "compressor" / "0.safetensors"
         assert saved_file.is_file()
 
         # Run 2 with matching signature adopts block "0"
