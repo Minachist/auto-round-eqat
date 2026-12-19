@@ -37,6 +37,9 @@ Steps, each optional (keys of the config dict):
                   by name prefix (``["model.language_model.layers.1.ple.ple_embedding.ngram_embedding."]``).
                   ``splice_link_from`` (or ``--splice-link-from``): a finished export whose shard of the
                   same name holds the same tensors is hardlinked instead (checked byte for byte).
+``rename``        rename tensors to the names the serving engine loads: ``{regex: replacement}``, applied in order
+                  with ``re.sub`` to every tensor name, the index, and the module names in quantization_config
+                  (``{"(\\.mlp\\.experts\\.\\d+)\\.up_proj\\.": "\\1.w1."}``). The data are copied as they are.
 ``copy_files``    byte-copy these files from the original (``save_pretrained`` rewrites
                   generation_config.json and drops ``processor_class``).
 ``copy_dirs``     copy these directories from the original (e.g. a second tokenizer).
@@ -90,8 +93,12 @@ DEFAULT_MTP_PATTERN = r"^mtp\.layers\.\d+\.(self_attn\.(q|k|v|o)_proj|mlp\.(gate
 # a regex over the layer index covers them.  ``re:`` targets are matched with
 # re.match against both the checkpoint name (model.language_model.layers.N...)
 # and vLLM's runtime prefixes (model.layers.N / language_model.model.layers.N);
-# the (model|language_model) head keeps mtp.* out.
-_EXPERT_RE = re.compile(r"^model\.language_model\.layers\.(\d+)\.mlp\.experts\.\d+\.(gate_proj|up_proj|down_proj)$")
+# the (model|language_model) head keeps mtp.* out.  The second form is Mistral 5's
+# (model.layers.N, experts renamed to w1 / w2).
+_EXPERT_RE = re.compile(
+    r"^model\.(?:language_model\.layers\.(\d+)\.mlp\.experts\.\d+\.(?:gate_proj|up_proj|down_proj)"
+    r"|layers\.(\d+)\.mlp\.experts\.\d+\.(?:w1|w2))$"
+)
 _EXPERTS_ALL_TARGET = r"re:(model|language_model)\..*\.mlp\.experts\..*"
 _SPECIAL_TARGETS = (("embed_tokens", "re:.*embed_tokens"), ("lm_head", "re:.*lm_head"))
 
@@ -190,9 +197,12 @@ class _Source:
 
     def __init__(self, source_dir: str):
         self.dir = source_dir
-        index_path = os.path.join(source_dir, INDEX_NAME)
-        if os.path.exists(index_path):
-            self.weight_map = _load_json(index_path)["weight_map"]
+        # transformers' index, else the one of Mistral's own format
+        for name in (INDEX_NAME, "consolidated.safetensors.index.json"):
+            index_path = os.path.join(source_dir, name)
+            if os.path.exists(index_path):
+                self.weight_map = _load_json(index_path)["weight_map"]
+                break
         else:
             self.weight_map = {
                 k: "model.safetensors" for k in _read_header(os.path.join(source_dir, "model.safetensors"))
@@ -440,6 +450,66 @@ def _splice_one(
     )
 
 
+def _rename(ckpt: _Checkpoint, spec: dict) -> None:
+    """Rename tensors by ``{regex: replacement}``. Only the shard headers and the index change."""
+    rules = [(re.compile(pattern), repl) for pattern, repl in spec.items()]
+    # a loader can skip a name it does not know without an error, so a rule that does nothing is refused
+    unused = [p.pattern for p, _ in rules if not any(p.search(name) for name in ckpt.weight_map)]
+    if unused:
+        raise ValueError(f"ct_finalize rename: no tensor matches {unused}")
+
+    def new_name(name: str) -> str:
+        for pattern, repl in rules:
+            name = pattern.sub(repl, name)
+        return name
+
+    weight_map = {new_name(name): shard for name, shard in ckpt.weight_map.items()}
+    if len(weight_map) != len(ckpt.weight_map):
+        raise ValueError("ct_finalize rename: two tensors would get the same name")
+    renamed = len(weight_map.keys() - ckpt.weight_map.keys())
+    for shard in sorted(set(ckpt.weight_map.values())):
+        path = os.path.join(ckpt.dir, shard)
+        with open(path, "rb") as f:
+            size = struct.unpack("<Q", f.read(8))[0]
+            header = json.loads(f.read(size))
+        new = {(k if k == "__metadata__" else new_name(k)): v for k, v in header.items()}
+        if len(new) != len(header):
+            raise ValueError(f"ct_finalize rename: two tensors of {shard} would get the same name")
+        if new.keys() == header.keys():
+            continue
+        raw = json.dumps(new, separators=(",", ":"), ensure_ascii=False).encode()
+        raw += b" " * (-len(raw) % 8)
+        fd, tmp = tempfile.mkstemp(prefix=shard + ".", suffix=".tmp", dir=ckpt.dir)
+        try:
+            with os.fdopen(fd, "wb") as out, open(path, "rb") as f:
+                out.write(struct.pack("<Q", len(raw)) + raw)
+                f.seek(8 + size)
+                shutil.copyfileobj(f, out, 16 << 20)
+            os.replace(tmp, path)  # never write through a hardlink shared with --src
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+    # ckpt.weight_map is the dict of ckpt.index
+    ckpt.weight_map.clear()
+    ckpt.weight_map.update(weight_map)
+
+    def new_module(name: str) -> str:
+        return name if name.startswith("re:") else new_name(name + ".weight").removesuffix(".weight")
+
+    for filename in ("config.json", "quantization_config.json"):
+        path = os.path.join(ckpt.dir, filename)
+        if not os.path.exists(path):
+            continue
+        config = _load_json(path)
+        quant = config.get("quantization_config", {}) if filename == "config.json" else config
+        for group in (quant.get("config_groups") or {}).values():
+            group["targets"] = [new_module(t) for t in group.get("targets") or []]
+        if quant.get("ignore"):
+            quant["ignore"] = [new_module(x) for x in quant["ignore"]]
+        _write_json(path, config)
+    logger.info(f"ct_finalize: renamed {renamed} tensors")
+
+
 def _copy_dirs(model_dir: str, source_dir: str, names) -> None:
     """Copy these directories of the original into the checkpoint (kept when the checkpoint has one already)."""
     for name in names:
@@ -525,7 +595,7 @@ def _build_targets(observed: dict) -> dict:
     for name, scheme in observed.items():
         m = _EXPERT_RE.match(name)
         if m:
-            expert_layers[scheme].add(int(m.group(1)))
+            expert_layers[scheme].add(int(m.group(1) or m.group(2)))
             continue
         target = name
         if not name.startswith("mtp."):
@@ -627,6 +697,7 @@ def finalize_checkpoint(model_dir: str, source_dir: str | None = None, device=No
         "mtp",
         "splice",
         "splice_link_from",
+        "rename",
         "copy_files",
         "copy_dirs",
         "remove_stray",
@@ -649,7 +720,7 @@ def finalize_checkpoint(model_dir: str, source_dir: str | None = None, device=No
     )
     if needs_source and not (source_dir and os.path.isdir(source_dir)):
         raise ValueError(f"ct_finalize: the original checkpoint is needed but not found: {source_dir!r}")
-    source = _Source(source_dir) if needs_source else None
+    source = _Source(source_dir) if (cfg.get("mtp") or cfg.get("splice")) else None
     ckpt = _Checkpoint(model_dir)
 
     if cfg.get("prune_empty"):
@@ -660,6 +731,8 @@ def finalize_checkpoint(model_dir: str, source_dir: str | None = None, device=No
         _mtp(ckpt, source, cfg["mtp"])
     if cfg.get("splice"):
         _splice(ckpt, source, cfg["splice"], cfg.get("splice_link_from"))
+    if cfg.get("rename"):
+        _rename(ckpt, cfg["rename"])
     ckpt.save_index()
     if cfg.get("copy_files"):
         files = DEFAULT_COPY_FILES if cfg["copy_files"] is True else cfg["copy_files"]

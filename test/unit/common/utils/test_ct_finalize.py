@@ -248,3 +248,78 @@ def test_cli_out_leaves_src_untouched(dirs, tmp_path):
     after = {p.name: (p.stat().st_mtime_ns, p.read_bytes()) for p in out.iterdir()}
     assert before == after
     assert "model.language_model.embed_tokens.weight_packed" in _names(dst)
+
+
+def _read(d):
+    out = {}
+    for path in d.glob("*.safetensors"):
+        with safe_open(str(path), "pt") as f:
+            out.update({k: f.get_tensor(k) for k in f.keys()})
+    return out
+
+
+def test_rename_changes_names_only(dirs, tmp_path):
+    src, out = dirs
+    rules = {r"(\.self_attn)\.q_proj\.": r"\1.wq.", r"^lm_head\.": "output."}
+    cfg = json.dumps({"prune_empty": True, "config_groups": False, "rename": rules})
+    quant = json.loads((out / "config.json").read_text())
+    quant["quantization_config"]["config_groups"]["group_1"]["targets"] = [
+        "model.language_model.layers.0.self_attn.q_proj",
+        "re:.*self_attn.q_proj",
+    ]
+    (out / "config.json").write_text(json.dumps(quant))
+    before, stamps = _read(out), {p.name: p.read_bytes() for p in out.iterdir()}
+    dst = tmp_path / "renamed"
+    main(["--src", str(out), "--out", str(dst), "--device", "cpu", "--config", cfg])
+    assert {p.name: p.read_bytes() for p in out.iterdir()} == stamps  # --src is hardlinked, never written
+    after = _read(dst)
+    assert set(after) == set(_names(dst))
+    for name, value in after.items():
+        was = name.replace(".self_attn.wq.", ".self_attn.q_proj.").replace("output.", "lm_head.")
+        assert torch.equal(value, before[was]) and value.dtype == before[was].dtype, name
+    assert "model.language_model.layers.0.self_attn.wq.weight_packed" in after
+    q = json.loads((dst / "config.json").read_text())["quantization_config"]
+    # names follow, patterns are the user's
+    assert q["config_groups"]["group_0"]["targets"] == ["Linear"]
+    assert q["config_groups"]["group_1"]["targets"] == [
+        "model.language_model.layers.0.self_attn.wq",
+        "re:.*self_attn.q_proj",
+    ]
+    assert "output" in q["ignore"] and "lm_head" not in q["ignore"]
+
+
+def test_rename_refuses_unused_rules_and_collisions(dirs):
+    _, out = dirs
+    with pytest.raises(ValueError, match="no tensor matches.*typo"):
+        finalize_checkpoint(str(out), device="cpu", rename={r"^lm_head\.": "output.", "typo": "x"})
+    with pytest.raises(ValueError, match="same name"):
+        finalize_checkpoint(str(out), device="cpu", rename={r"\.experts\.\d+\.": ".experts.0."})
+    assert "lm_head.weight" in _names(out)
+
+
+def test_expert_targets_by_naming():
+    """Experts of model.layers.N stay listed by name, except under Mistral 5's w1 / w2."""
+    from auto_round.export.formats.compressed_tensors.finalize import _build_targets
+
+    def targets(head, projs):
+        names = [f"{head}.layers.{i}.mlp.experts.{e}.{p}" for i in range(2) for e in range(2) for p in projs]
+        return names, _build_targets(dict.fromkeys(names, (4, 128, True)))[(4, 128, True)]
+
+    pattern = [r"re:(model|language_model)\..*\.mlp\.experts\..*"]
+    qwen = ("gate_proj", "up_proj", "down_proj")
+    assert targets("model.language_model", qwen)[1] == pattern
+    names, got = targets("model", qwen)
+    assert got == sorted(names)
+    assert targets("model", ("w1", "w2"))[1] == pattern
+
+
+def test_source_may_be_in_mistral_format(dirs):
+    """An original with consolidated.safetensors.index.json, read only when tensors are taken from it."""
+    src, out = dirs
+    os.rename(src / "model.safetensors", src / "consolidated-00001-of-00001.safetensors")
+    finalize_checkpoint(str(out), source_dir=str(src), device="cpu", prune_empty=True, copy_files=True)
+    with safe_open(str(src / "consolidated-00001-of-00001.safetensors"), "pt") as f:
+        weight_map = dict.fromkeys(f.keys(), "consolidated-00001-of-00001.safetensors")
+    (src / "consolidated.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
+    finalize_checkpoint(str(out), source_dir=str(src), device="cpu", mtp={"bits": 8, "group_size": 128})
+    assert "mtp.layers.0.mlp.down_proj.weight_packed" in _names(out)
