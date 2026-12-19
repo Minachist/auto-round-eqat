@@ -118,16 +118,26 @@ _EXTRA_QUANT_TENSOR_ATTRS = (
     "weight_global_scale",
     "input_global_scale",
     "act_max",
+    "act_scale",
 )
 _EXTRA_ATTR_KEY_PREFIX = "__ar_extra_attr__."
+# safetensors metadata key: the same attributes where a layer holds a plain number or None instead of a tensor
+# (symmetric quantization keeps one scalar ``zp``), as JSON {sub-module name: {attribute: value}}.
+_EXTRA_SCALARS_METADATA_KEY = "__ar_extra_scalars__"
 _RESUME_META_FILENAME = "_resume_meta.json"
 
 
-def _load_state_dict_into_module(state_dict: dict, module: torch.nn.Module) -> None:
+def _load_state_dict_into_module(state_dict: dict, module: torch.nn.Module, keep_saved_dtype: bool = False) -> None:
     """Assign every key in *state_dict* to the corresponding sub-module.
 
     Handles cleared parameters (empty tensors) and wrapper objects that store
-    the original layer in an ``orig_layer`` attribute.
+    the original layer in an ``orig_layer`` attribute. The file can come from a
+    block with wrappers (activation quantization keeps them until the export)
+    while *module* has none, as in a resumed process.
+
+    With *keep_saved_dtype*, a parameter that is still on meta takes the dtype of
+    the saved tensor, not the dtype of the meta skeleton. This is for files that
+    the offloader wrote: their dtype is the one the block had in memory.
     """
     extra_attrs = {
         key[len(_EXTRA_ATTR_KEY_PREFIX) :]: state_dict.pop(key)
@@ -140,6 +150,8 @@ def _load_state_dict_into_module(state_dict: dict, module: torch.nn.Module) -> N
         target = module
         try:
             for part in parts[:-1]:
+                if part == "orig_layer" and not hasattr(target, part):
+                    continue
                 target = getattr(target, part)
         except AttributeError:
             continue
@@ -155,8 +167,10 @@ def _load_state_dict_into_module(state_dict: dict, module: torch.nn.Module) -> N
                 # onto a previously-cleared real (cpu/cuda) tensor. Target "cpu"
                 # in that case instead of literally copying to meta (which would
                 # silently discard the just-read real data).
-                target_device = "cpu" if old_param.device.type == "meta" else old_param.device
-                param = param.to(dtype=old_param.dtype, device=target_device)
+                on_meta = old_param.device.type == "meta"
+                target_device = "cpu" if on_meta else old_param.device
+                target_dtype = param.dtype if on_meta and keep_saved_dtype else old_param.dtype
+                param = param.to(dtype=target_dtype, device=target_device)
                 setattr(target, param_name, torch.nn.Parameter(param, requires_grad=old_param.requires_grad))
             else:
                 setattr(target, param_name, param)
@@ -177,6 +191,17 @@ def _load_state_dict_into_module(state_dict: dict, module: torch.nn.Module) -> N
             tensor = tensor.to(device=ref_tensor.device)
         setattr(target, parts[-1], tensor)
     del state_dict, extra_attrs
+
+
+def _load_extra_scalars_into_module(metadata: dict | None, module: torch.nn.Module) -> None:
+    """Set back the non-tensor quantization attributes that ``_save_to_disk`` put in the file metadata."""
+    for sub_name, attrs in json.loads((metadata or {}).get(_EXTRA_SCALARS_METADATA_KEY, "{}")).items():
+        target = get_module(module, sub_name) if sub_name else module
+        if target is None:
+            continue
+        target = getattr(target, "orig_layer", target)
+        for attr, value in attrs.items():
+            setattr(target, attr, value)
 
 
 def _clear_module_weights(
@@ -1063,6 +1088,7 @@ class OffloadManager:
                     _put_unique_tensor(k, v)
 
             seen_targets: set[int] = set()
+            extra_scalars: dict[str, dict[str, Any]] = {}
             for sub_name, sub_mod in module.named_modules():
                 target = sub_mod.orig_layer if hasattr(sub_mod, "orig_layer") else sub_mod
                 if id(target) in seen_targets:
@@ -1072,7 +1098,9 @@ class OffloadManager:
                     if attr in target._parameters or attr in target._buffers:
                         continue
                     val = getattr(target, attr, None)
-                    if isinstance(val, torch.Tensor) and val.device.type != "meta" and val.numel() > 0:
+                    if attr in vars(target) and (val is None or isinstance(val, (bool, int, float))):
+                        extra_scalars.setdefault(sub_name, {})[attr] = val
+                    elif isinstance(val, torch.Tensor) and val.device.type != "meta" and val.numel() > 0:
                         key = (
                             f"{_EXTRA_ATTR_KEY_PREFIX}{sub_name}.{attr}"
                             if sub_name
@@ -1090,7 +1118,8 @@ class OffloadManager:
                 return
             fd, tmp_path = tempfile.mkstemp(dir=tmpdir, prefix=f".tmp_{safe_name}_", suffix=".safetensors")
             os.close(fd)
-            safe_save_file(state_dict, tmp_path)
+            file_metadata = {_EXTRA_SCALARS_METADATA_KEY: json.dumps(extra_scalars)} if extra_scalars else None
+            safe_save_file(state_dict, tmp_path, metadata=file_metadata)
             os.replace(tmp_path, save_path)
             tmp_path = None
             self._saved[name] = {"save_path": save_path}
@@ -1120,17 +1149,31 @@ class OffloadManager:
             logger.warning(f"OffloadManager: file not found {save_path}")
             return
         try:
+            from safetensors import safe_open
             from safetensors.torch import load_file as safe_load_file
 
             state_dict = safe_load_file(save_path, device="cpu")
+            with safe_open(save_path, framework="pt") as f:
+                file_metadata = f.metadata()
             # Replace every tensor with a private copy so the mapping is
             # released as soon as this method returns.
             for key in list(state_dict.keys()):
                 tensor = state_dict[key]
                 state_dict[key] = tensor.clone()
                 del tensor
-            _load_state_dict_into_module(state_dict, module)
+            saved_names = {key.replace("orig_layer.", "") for key in state_dict}
+            _load_state_dict_into_module(state_dict, module, keep_saved_dtype=True)
+            _load_extra_scalars_into_module(file_metadata, module)
+            if name in (self._allowed_resume_names or ()):
+                # An export takes a model with meta tensors for one whose shards are already written.
+                names = {key.replace("orig_layer.", ""): tensor for key, tensor in module.state_dict().items()}
+                lost = [key for key in sorted(saved_names & names.keys()) if names[key].device.type == "meta"]
+                if lost:
+                    raise RuntimeError(f"{len(lost)} saved tensors were not restored, e.g. {lost[0]}")
         except Exception as e:
+            if name in (self._allowed_resume_names or ()):
+                # An earlier process tuned this block. If it stays empty, the export writes garbage.
+                raise RuntimeError(f"OffloadManager: failed to load the resumed block {name} from {save_path}") from e
             logger.warning(f"OffloadManager: failed to load {name}: {e}")
 
     def _remove_saved_entry(self, name: str) -> None:

@@ -462,6 +462,93 @@ class TestOffloadQuantExtraAttrsAndCustomDir:
         torch.testing.assert_close(q_proj.imatrix, torch.arange(8, dtype=torch.float32))
         torch.testing.assert_close(model.embed_tokens.scale, torch.ones(16, 1) * 0.2)
 
+    def test_resumed_process_restores_scalar_attrs_and_saved_dtype(self, tmp_path, monkeypatch):
+        from auto_round.utils.offload import OffloadManager
+
+        monkeypatch.setenv("AR_WORK_SPACE", str(tmp_path / "ws"))
+        monkeypatch.setenv("AR_RESUME_DIR", str(tmp_path / "resume"))
+
+        def build(dtype):
+            block = nn.ModuleDict(
+                {"proj": nn.Linear(4, 4, bias=False, dtype=dtype), "norm": nn.LayerNorm(4, dtype=dtype)}
+            )
+            return nn.ModuleDict({"block": block})
+
+        model = build(torch.bfloat16)
+        weight = model["block"]["proj"].weight.detach().clone()
+        model["block"]["proj"].scale = torch.full((4, 1), 0.5)
+        model["block"]["proj"].zp = 8  # symmetric quantization: one plain number
+        model["block"]["proj"].weight_global_scale = None
+        mgr = OffloadManager(mode="offload", offload_dir_prefix="compressor")
+        mgr.bind_resume_blocks("sig", set())
+        mgr.offload(model, "block")
+        del mgr
+
+        # A new process: a float32 meta skeleton without any quantization attribute.
+        with torch.device("meta"):
+            fresh = build(torch.float32)
+        resumed = OffloadManager(mode="offload", offload_dir_prefix="compressor")
+        assert resumed.bind_resume_blocks("sig", {"block"}) == {"block"}
+        resumed.reload(fresh, "block")
+
+        proj = fresh["block"]["proj"]
+        assert proj.zp == 8
+        assert proj.weight_global_scale is None
+        torch.testing.assert_close(proj.scale, torch.full((4, 1), 0.5))
+        assert proj.weight.dtype == torch.bfloat16 and torch.equal(proj.weight, weight)
+        assert fresh["block"]["norm"].weight.dtype == torch.bfloat16
+
+    def test_resumed_process_loads_a_block_saved_with_wrappers(self, tmp_path, monkeypatch):
+        from auto_round.utils.offload import OffloadManager
+
+        class ActivationWrapper(nn.Module):
+            def __init__(self, orig_layer):
+                super().__init__()
+                self.orig_layer = orig_layer
+
+        monkeypatch.setenv("AR_WORK_SPACE", str(tmp_path / "ws"))
+        monkeypatch.setenv("AR_RESUME_DIR", str(tmp_path / "resume"))
+
+        linear = nn.Linear(4, 4)
+        linear.scale = torch.full((4, 1), 0.5)
+        linear.zp = 0
+        weight = linear.weight.detach().clone()
+        model = nn.ModuleDict({"block": nn.ModuleDict({"proj": ActivationWrapper(linear)})})
+        mgr = OffloadManager(mode="offload", offload_dir_prefix="compressor")
+        mgr.bind_resume_blocks("sig", set())
+        mgr.offload(model, "block")
+        del mgr
+
+        with torch.device("meta"):
+            fresh = nn.ModuleDict({"block": nn.ModuleDict({"proj": nn.Linear(4, 4)})})
+        resumed = OffloadManager(mode="offload", offload_dir_prefix="compressor")
+        resumed.bind_resume_blocks("sig", {"block"})
+        resumed.reload(fresh, "block")
+        proj = fresh["block"]["proj"]
+        torch.testing.assert_close(proj.weight, weight)
+        assert proj.bias.device.type == "cpu"
+        torch.testing.assert_close(proj.scale, torch.full((4, 1), 0.5))
+        assert proj.zp == 0
+
+    def test_unreadable_resumed_block_raises(self, tmp_path, monkeypatch):
+        from auto_round.utils.offload import OffloadManager
+
+        monkeypatch.setenv("AR_WORK_SPACE", str(tmp_path / "ws"))
+        monkeypatch.setenv("AR_RESUME_DIR", str(tmp_path / "resume"))
+
+        model = nn.Sequential(nn.Linear(4, 4))
+        mgr = OffloadManager(mode="offload", offload_dir_prefix="compressor")
+        mgr.bind_resume_blocks("sig", set())
+        mgr.offload(model, "0")
+        with open(mgr._saved["0"]["save_path"], "r+b") as f:
+            f.truncate(16)
+        del mgr
+
+        resumed = OffloadManager(mode="offload", offload_dir_prefix="compressor")
+        resumed.bind_resume_blocks("sig", {"0"})
+        with pytest.raises(RuntimeError, match="failed to load the resumed block 0"):
+            resumed.reload(model, "0")
+
     def test_gc_does_not_delete_resume_offload_files(self, tmp_path, monkeypatch):
         import gc
 
