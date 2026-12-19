@@ -27,7 +27,6 @@ import hashlib
 import json
 import os
 import random
-import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -159,11 +158,17 @@ def _to_cpu_recursive(obj):
     return obj
 
 
-def _atomic_write_json(path: Path, data: dict) -> None:
-    fd, tmp_path = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp_resume_")
+def _atomic_write(path: Path, write) -> None:
+    """Call ``write(file)`` on a temporary file, then rename it: ``path`` only ever names a complete file.
+
+    The temporary name is fixed, so the next attempt replaces what a killed process left.
+    """
+    tmp_path = path.with_name(path.name + ".tmp")
     try:
-        with os.fdopen(fd, "w") as f:
-            json.dump(data, f)
+        with open(tmp_path, "wb") as f:
+            write(f)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp_path, path)
     except Exception:
         try:
@@ -173,13 +178,23 @@ def _atomic_write_json(path: Path, data: dict) -> None:
         raise
 
 
+def _atomic_write_json(path: Path, data: dict) -> None:
+    _atomic_write(path, lambda f: f.write(json.dumps(data).encode("utf-8")))
+
+
 class ResumeState:
     """Tracks which blocks of a tuning run have already been quantized and
-    written to disk, plus the one small tensor (``q_input``) needed to resume
-    the sequential calibration chain correctly. Keyed by a signature over the
+    written to disk, plus the tensors (``q_input``, ``input_ids``) needed to
+    resume the sequential calibration chain correctly. Keyed by a signature over the
     run's identifying configuration, so a resume directory reused for a
     different model/scheme/dataset is detected and ignored rather than
     silently misapplied.
+
+    The file names of the chain tensors, like the one of the RNG state, contain
+    the number of completed blocks. The files of the next block never replace
+    the files that the manifest on disk belongs to, and those are removed only
+    after the manifest has moved on: a process that is killed at any point
+    leaves one consistent set.
     """
 
     def __init__(self, resume_dir: str, signature: str, block_names: list[str]):
@@ -188,8 +203,6 @@ class ResumeState:
         self.signature = signature
         self.block_names = list(block_names)
         self.manifest_path = self.dir / _MANIFEST_NAME
-        self.q_input_path = self.dir / _Q_INPUT_NAME
-        self.input_ids_path = self.dir / _INPUT_IDS_NAME
         self.rng_state_path = self.dir / _RNG_STATE_NAME
         self.completed_blocks: list[str] = []
         self._staged_rng_states: dict[str, dict[str, Any]] = {}
@@ -228,6 +241,34 @@ class ResumeState:
         """Index of the first block not yet completed."""
         return len(self.completed_blocks)
 
+    @property
+    def q_input_path(self) -> Path:
+        return self._chain_path(_Q_INPUT_NAME)
+
+    @property
+    def input_ids_path(self) -> Path:
+        return self._chain_path(_INPUT_IDS_NAME)
+
+    def _chain_path(self, name: str) -> Path:
+        """File of a chain tensor for ``completed_blocks``; the name without a count if an older version wrote it."""
+        count = len(self.completed_blocks)
+        if not self._chain_path_for_count(_INPUT_IDS_NAME, count).exists() and (self.dir / _INPUT_IDS_NAME).exists():
+            return self.dir / name
+        return self._chain_path_for_count(name, count)
+
+    def _chain_path_for_count(self, name: str, completed_count: int) -> Path:
+        return self.dir / name.replace(".pt", f"_{completed_count}.pt")
+
+    def _remove_chain_files(self, keep_count: int | None = None) -> None:
+        for name in (_Q_INPUT_NAME, _INPUT_IDS_NAME):
+            keep = self._chain_path_for_count(name, keep_count) if keep_count is not None else None
+            for path in self.dir.glob(name.replace(".pt", "*.pt*")):
+                if path != keep:
+                    try:
+                        path.unlink()
+                    except OSError:
+                        pass
+
     def load_q_input(self):
         return self._load_tensor(self.q_input_path)
 
@@ -247,18 +288,8 @@ class ResumeState:
         payload = dict(rng_state)
         if completed_count is not None:
             payload["completed_count"] = completed_count
-        fd, tmp_path = tempfile.mkstemp(dir=str(self.dir), prefix="tmp_rng_", suffix=".pt")
-        try:
-            with os.fdopen(fd, "wb") as f:
-                torch.save(payload, f)
-            os.replace(tmp_path, target_path)
-            return target_path
-        except Exception:
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
-            raise
+        _atomic_write(target_path, lambda f: torch.save(payload, f))
+        return target_path
 
     def restore_rng_state(self) -> bool:
         """Restore the persisted RNG snapshot matching ``completed_blocks``; returns True when restored."""
@@ -299,16 +330,18 @@ class ResumeState:
         assert (
             block_name == expected
         ), f"ResumeState.mark_block_done called out of order: expected {expected!r}, got {block_name!r}"
+        new_count = prev_count + 1
+        q_input_path = self._chain_path_for_count(_Q_INPUT_NAME, new_count)
         if q_input is not None:
-            torch.save(_to_cpu_recursive(q_input), self.q_input_path)
-        elif self.q_input_path.exists():
-            self.q_input_path.unlink()
+            _atomic_write(q_input_path, lambda f: torch.save(_to_cpu_recursive(q_input), f))
+        elif q_input_path.exists():
+            q_input_path.unlink()
         # input_ids is required (unlike q_input, which is legitimately None
         # when enable_quanted_input=False) -- the FP reference chain always
         # exists.
-        torch.save(_to_cpu_recursive(input_ids), self.input_ids_path)
+        input_ids_path = self._chain_path_for_count(_INPUT_IDS_NAME, new_count)
+        _atomic_write(input_ids_path, lambda f: torch.save(_to_cpu_recursive(input_ids), f))
         staged_rng = self._staged_rng_states.pop(block_name, None)
-        new_count = prev_count + 1
         if staged_rng is not None:
             self.save_rng_state(staged_rng, completed_count=new_count)
         self.completed_blocks.append(block_name)
@@ -316,6 +349,7 @@ class ResumeState:
             self.manifest_path,
             {"signature": self.signature, "completed_blocks": self.completed_blocks},
         )
+        self._remove_chain_files(keep_count=new_count)
         if staged_rng is not None and prev_count > 0:
             prev_rng = self._rng_path_for_count(prev_count)
             if prev_rng.exists():
@@ -330,14 +364,15 @@ class ResumeState:
         an in-progress one (only possible if reusing the exact same
         model/scheme/dataset/block list, but still worth cleaning up)."""
         self._staged_rng_states.clear()
-        candidates = [self.manifest_path, self.q_input_path, self.input_ids_path, self.rng_state_path]
-        candidates.extend(self.dir.glob("resume_rng_state_*.pt"))
+        candidates = [self.manifest_path, self.rng_state_path]
+        candidates.extend(self.dir.glob("resume_rng_state_*.pt*"))
         for p in candidates:
             if p.exists():
                 try:
                     p.unlink()
                 except OSError:
                     pass
+        self._remove_chain_files()
 
 
 def compute_run_signature(

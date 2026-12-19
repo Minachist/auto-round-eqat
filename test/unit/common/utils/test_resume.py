@@ -69,6 +69,54 @@ class TestResumeState:
         state2.mark_block_done("b0", q_input=None, input_ids=torch.zeros(2))
         assert not state2.q_input_path.exists()
 
+    @pytest.mark.parametrize("completed_writes", [0, 1, 2, 3])
+    def test_kill_while_a_block_is_recorded_keeps_the_previous_state(self, tmp_path, monkeypatch, completed_writes):
+        """b1 writes q_input, input_ids, the RNG state and the manifest. A kill between any two of them must leave
+        what b0 wrote, not a q_input of b1 with the input_ids of b0."""
+        import auto_round.utils.resume as resume_mod
+
+        state = ResumeState(str(tmp_path), "sig", ["b0", "b1"])
+        state.mark_block_done("b0", q_input=torch.full((2,), 1.0), input_ids=torch.full((2,), 10.0))
+
+        original_write = resume_mod._atomic_write
+        writes = []
+
+        def killed_write(path, write):
+            if len(writes) == completed_writes:
+                raise KeyboardInterrupt
+            writes.append(path)
+            original_write(path, write)
+
+        monkeypatch.setattr(resume_mod, "_atomic_write", killed_write)
+        state.stage_rng_state("b1", resume_mod.capture_rng_state())
+        with pytest.raises(KeyboardInterrupt):
+            state.mark_block_done("b1", q_input=torch.full((2,), 2.0), input_ids=torch.full((2,), 20.0))
+        monkeypatch.undo()
+
+        resumed = ResumeState(str(tmp_path), "sig", ["b0", "b1"])
+        assert resumed.completed_blocks == ["b0"]
+        assert torch.equal(resumed.load_q_input(), torch.full((2,), 1.0))
+        assert torch.equal(resumed.load_input_ids(), torch.full((2,), 10.0))
+
+        resumed.mark_block_done("b1", q_input=None, input_ids=torch.full((2,), 20.0))
+        assert sorted(p.name for p in tmp_path.glob("resume_*_*.pt") if "rng" not in p.name) == [
+            "resume_input_ids_2.pt"
+        ]
+
+    def test_reads_chain_files_without_a_count(self, tmp_path):
+        """State of a version that wrote resume_q_input.pt and resume_input_ids.pt."""
+        state = ResumeState(str(tmp_path), "sig", ["b0", "b1"])
+        state.mark_block_done("b0", q_input=torch.ones(2), input_ids=torch.zeros(2))
+        state.q_input_path.rename(tmp_path / "resume_q_input.pt")
+        state.input_ids_path.rename(tmp_path / "resume_input_ids.pt")
+
+        resumed = ResumeState(str(tmp_path), "sig", ["b0", "b1"])
+        assert torch.equal(resumed.load_q_input(), torch.ones(2))
+        assert torch.equal(resumed.load_input_ids(), torch.zeros(2))
+        resumed.mark_block_done("b1", q_input=torch.ones(2), input_ids=torch.zeros(2))
+        assert not (tmp_path / "resume_q_input.pt").exists()
+        assert not (tmp_path / "resume_input_ids.pt").exists()
+
     def test_mismatched_signature_starts_fresh(self, tmp_path):
         state = ResumeState(str(tmp_path), "sig-a", ["b0", "b1"])
         state.mark_block_done("b0", q_input=None, input_ids=torch.zeros(2))
