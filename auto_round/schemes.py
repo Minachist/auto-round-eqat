@@ -289,7 +289,7 @@ class QuantizationScheme:
             and (not self.is_act_nv_fp() or "static_gs" not in self.act_data_type)
             and not is_nvfp4_e5m3_family(self.act_data_type or "")
             and not self.is_act_mx_fp()
-            and not self.is_dynamic_wint8aint8()
+            and not self.is_dynamic_wintnaint8()
             and not self.is_static_afp8()
         ):
             logger.warning_once(
@@ -450,6 +450,18 @@ class QuantizationScheme:
         if not self.act_dynamic:
             return False
         return self.is_wint8aint8()
+
+    def is_dynamic_wintnaint8(self) -> bool:
+        """INT2-8 weights with dynamic INT8 activations."""
+        if not self.act_dynamic or self.act_data_type is None or self.data_type is None:
+            return False
+        return self.is_wint8aint8() or (
+            "int" in self.data_type
+            and self.bits in range(2, 9)
+            and "int" in self.act_data_type
+            and self.act_bits == 8
+            and self.super_group_size is None
+        )
 
 
 def preset_name_to_scheme(name: str) -> QuantizationScheme:

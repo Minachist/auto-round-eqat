@@ -93,7 +93,7 @@ class LLMCompressorFormat(OutputFormat):
                         f"please note that group_size={scheme.group_size}"
                         " may not be supported for llm_compressor format, and cannot be loaded in llm_compressor"
                     )
-            elif scheme.is_dynamic_wint8aint8():
+            elif scheme.is_dynamic_wintnaint8():
                 from auto_round.export.formats.compressed_tensors import check_compressed_tensors_supported
 
                 check_compressed_tensors_supported()
@@ -168,18 +168,22 @@ class LLMCompressorFormat(OutputFormat):
             ):
                 return None, scheme, layer_config, quant_block_list
             else:
-                bits, group_size, sym, act_bits = 8, -1, True, 8
+                # INT8 activations, dynamic. INT8 weights per channel are exported as int-quantized, every other
+                # INT2-8 weight as pack-quantized (see construct_ct_scheme), which needs symmetric activations.
+                int_quantized = scheme.bits == 8 and scheme.group_size == -1
                 assert (
-                    scheme.bits == bits
-                    and scheme.group_size == group_size
-                    and scheme.sym == sym
-                    and scheme.act_bits == act_bits
-                    and scheme.act_dynamic
+                    scheme.is_dynamic_wintnaint8()
+                    and scheme.sym
+                    and isinstance(scheme.group_size, int)
+                    and (scheme.group_size == -1 or scheme.group_size > 0)
+                    and (int_quantized or (scheme.act_sym and scheme.act_group_size == -1))
                 ), (
-                    f"Currently only support to export llm_compressor format for sym dynamic quantized"
-                    f" W{scheme.bits}A{scheme.act_bits} model with group_size={group_size},"
+                    f"With quantized activations, the llm_compressor format supports symmetric INT2-8 weights with"
+                    f" group_size=-1 or >0 and dynamic symmetric INT8 activations with act_group_size=-1,"
                     f" but got bits={scheme.bits}, group_size={scheme.group_size}, sym={scheme.sym},"
-                    f" act_bits={scheme.act_bits}"
+                    f" act_bits={scheme.act_bits}, act_data_type={scheme.act_data_type},"
+                    f" act_group_size={scheme.act_group_size}, act_sym={scheme.act_sym},"
+                    f" act_dynamic={scheme.act_dynamic}"
                 )
             return None, scheme, layer_config, quant_block_list
         return None, scheme, layer_config, quant_block_list

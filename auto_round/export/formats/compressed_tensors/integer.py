@@ -102,6 +102,11 @@ def construct_ct_scheme(layer):
         weights=weights_args,
         input_activations=activations_args,
     )
+    # compressed-tensors infers int-quantized (one byte per weight) for every integer weight with integer
+    # activations. vLLM reads weights below 8 bits, or with groups, together with INT8 activations only from
+    # pack-quantized.
+    if activations_args is not None and weights_args.type == "int" and (layer.bits < 8 or layer.group_size != -1):
+        scheme.format = "pack-quantized"
     return scheme
 
 

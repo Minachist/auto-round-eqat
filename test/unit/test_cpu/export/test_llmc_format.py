@@ -49,6 +49,53 @@ def test_llmc_format_accepts_full_precision_dtype_aliases(data_type, monkeypatch
     assert output_format.backend.output_format == "llm_compressor:mx_fp"
 
 
+class TestLLMCIntWeightsWithInt8Activations:
+    """INT2-8 weights with dynamic INT8 activations (WnA8)."""
+
+    ACT = {"act_bits": 8, "act_group_size": -1}
+
+    @staticmethod
+    def _export(model_path, output_dir, **kwargs):
+        from safetensors.torch import load_file
+
+        ar = AutoRound(model_path, iters=0, disable_opt_rtn=True, **kwargs)
+        _, folder = ar.quantize_and_save(output_dir=str(output_dir), format="llm_compressor")
+        tensors = {}
+        for name in os.listdir(folder):
+            if name.endswith(".safetensors"):
+                tensors.update(load_file(os.path.join(folder, name)))
+        with open(os.path.join(folder, "config.json"), encoding="utf-8") as f:
+            return tensors, json.load(f)["quantization_config"]
+
+    @pytest.mark.parametrize("scheme", ["W2A16G32", "W4A16G32", "W8A16G32"])
+    def test_weights_are_packed_like_weight_only(self, tiny_opt_model_path, tmp_path, scheme):
+        weight_only, _ = self._export(tiny_opt_model_path, tmp_path / "a16", scheme=scheme)
+        tensors, config = self._export(tiny_opt_model_path, tmp_path / "a8", scheme=scheme, **self.ACT)
+
+        assert tensors.keys() == weight_only.keys()
+        for name, tensor in weight_only.items():
+            assert torch.equal(tensors[name], tensor), name
+        (group,) = config["config_groups"].values()
+        assert config["format"] == group["format"] == "pack-quantized"
+        assert (group["weights"]["num_bits"], group["weights"]["group_size"]) == (int(scheme[1]), 32)
+        activations = group["input_activations"]
+        assert (activations["num_bits"], activations["strategy"]) == (8, "token")
+        assert activations["dynamic"] is True and activations["symmetric"] is True
+
+    def test_int8_per_channel_stays_int_quantized(self, tiny_opt_model_path, tmp_path):
+        _, config = self._export(tiny_opt_model_path, tmp_path / "out", scheme="INT8")
+        (group,) = config["config_groups"].values()
+        assert config["format"] == group["format"] == "int-quantized"
+
+    @pytest.mark.parametrize(
+        "unsupported",
+        [{"sym": False}, {"act_sym": False}, {"act_group_size": 32}, {"act_bits": 4}, {"act_dynamic": False}],
+    )
+    def test_unsupported_settings_are_rejected(self, tiny_opt_model_path, tmp_path, unsupported):
+        with pytest.raises((AssertionError, ValueError, NotImplementedError)):
+            self._export(tiny_opt_model_path, tmp_path / "out", scheme="W4A16G32", **{**self.ACT, **unsupported})
+
+
 class TestLLMCZpInt8:
     """pack_layer must hand compressed_tensors an int8 zero-point tensor:
     NeUQI stores zp as a float32 integral-valued tensor, and CT's packer
