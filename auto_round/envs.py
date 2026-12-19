@@ -254,6 +254,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Results are identical for any value -- rows stay independent. A fixed count and "auto"
     # are both torch.compile-friendly (constant fused shape -> no per-count recompile).
     "AR_MOE_CHUNK": lambda: os.getenv("AR_MOE_CHUNK", "auto").lower(),
+    # Run the fused weight quantization of the grouped MoE forward under activation checkpointing:
+    # less GPU memory until backward, about 17% more time per iteration. Results are identical.
+    "AR_MOE_QDQ_RECOMPUTE": lambda: os.getenv("AR_MOE_QDQ_RECOMPUTE", "0").lower() in ("1", "true", "yes"),
     # Where to place huge, non-quantizable per-layer ngram/PLE embeddings (e.g. Qwen4-Exp's
     # ~95 GiB table) during per-block tuning. They do not participate in tuning but must run to
     # produce correct block outputs.

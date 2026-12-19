@@ -94,6 +94,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.utils.checkpoint import checkpoint
 
 from auto_round import envs
 from auto_round.modeling.fused_moe.utils import (
@@ -608,6 +609,9 @@ def _supports_batched_qdq(layer: nn.Module) -> bool:
 
 _UNBATCHABLE = object()
 
+#: Attributes of the wrapped projections that are concatenated for one fused quant-func call.
+_FUSED_TUNING_TENSORS = ("value", "min_scale", "max_scale", "weight_min", "weight_max", "init_scale")
+
 
 def _cat_tuning_tensors(layers: list[nn.Module], name: str) -> torch.Tensor | None | object:
     """Concatenate a per-row tuning tensor across experts, or pass a shared scalar through.
@@ -706,6 +710,11 @@ def _batched_qdq_weights(
     view of the fused result (free operand for the grouped-GEMM kernel, or ``None`` if the
     result is not contiguous). Returns ``None`` when the slot turned out not to be
     eligible and the caller must go per-expert.
+
+    With ``AR_MOE_QDQ_RECOMPUTE`` the quant func and the concatenation of its inputs run under
+    activation checkpointing: until backward, autograd keeps the fused result, which the GEMM
+    needs anyway, and not the concatenated fp32 ``value`` and the intermediates of every chunk
+    of the block. Backward replays one chunk at a time. The results are the same.
     """
     ref = layers[0]
     orig = ref.orig_layer
@@ -725,7 +734,6 @@ def _batched_qdq_weights(
             weight = layer.orig_layer.get_weight()
         weight = weight.to(ref.device)
         raw_weights.append(weight.reshape(1, -1) if per_tensor else weight)
-    fused_input = torch.cat(raw_weights, dim=0)  # (E, out * in) or (E * out, in)
 
     # WrapperLinear._qdq_weight clamps the *parameters* in place; do the same here so the
     # optimizer sees identical state, then concatenate the clamped values.
@@ -736,10 +744,7 @@ def _batched_qdq_weights(
             if isinstance(param, torch.Tensor) and param.dim() > 0:
                 param.data.clamp_(min_bound, max_bound)
 
-    fused: dict[str, object] = {
-        name: _cat_tuning_tensors(layers, name)
-        for name in ("value", "min_scale", "max_scale", "weight_min", "weight_max", "init_scale")
-    }
+    fused: dict[str, object] = {name: _cat_tuning_tensors(layers, name) for name in _FUSED_TUNING_TENSORS}
     if isinstance(fusion_group_size, tuple):
         # 2-D blocks never carry a per-layer global scale (checked by _supports_batched_qdq).
         fused["global_scale"] = None
@@ -766,24 +771,37 @@ def _batched_qdq_weights(
     if not allow_compiled:
         quant_func = getattr(ref, "weight_quant_func_eager", None) or quant_func
 
-    weight_q, _, _ = quant_func(
-        fused_input,
-        bits=orig.bits,
-        group_size=fusion_group_size,
-        v=fused["value"],
-        min_scale=fused["min_scale"],
-        max_scale=fused["max_scale"],
-        scale_dtype=orig.scale_dtype,
-        tensor_min=fused["weight_min"],
-        tensor_max=fused["weight_max"],
-        data_type=ref.data_type,
-        q_scale_thresh=ref.q_scale_thresh,
-        imatrix=fused["imatrix"],
-        global_scale=fused["global_scale"],
-        init_scale=fused["init_scale"],
-        **quant_kwargs,
-    )
-    weight_q = weight_q.to(fused_input.dtype)
+    def fused_qdq(tuned: dict[str, object]) -> torch.Tensor:
+        fused_input = torch.cat(raw_weights, dim=0)  # (E, out * in) or (E * out, in)
+        weight_q, _, _ = quant_func(
+            fused_input,
+            bits=orig.bits,
+            group_size=fusion_group_size,
+            v=tuned["value"],
+            min_scale=tuned["min_scale"],
+            max_scale=tuned["max_scale"],
+            scale_dtype=orig.scale_dtype,
+            tensor_min=tuned["weight_min"],
+            tensor_max=tuned["weight_max"],
+            data_type=ref.data_type,
+            q_scale_thresh=ref.q_scale_thresh,
+            imatrix=fused["imatrix"],
+            global_scale=fused["global_scale"],
+            init_scale=tuned["init_scale"],
+            **quant_kwargs,
+        )
+        return weight_q.to(fused_input.dtype)
+
+    if envs.AR_MOE_QDQ_RECOMPUTE and torch.is_grad_enabled():
+        # Only the checks above needed the concatenated tensors. Build them again inside the checkpoint, where
+        # autograd does not keep them.
+        fused = {name: value for name, value in fused.items() if name in ("imatrix", "global_scale")}
+        weight_q = checkpoint(
+            lambda: fused_qdq({name: _cat_tuning_tensors(layers, name) for name in _FUSED_TUNING_TENSORS}),
+            use_reentrant=False,
+        )
+    else:
+        weight_q = fused_qdq(fused)
 
     stacked = None
     if weight_q.is_contiguous():

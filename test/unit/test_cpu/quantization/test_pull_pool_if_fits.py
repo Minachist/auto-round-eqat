@@ -10,6 +10,7 @@ references). The gate arithmetic is exercised with tensor/block fakes and a
 monkeypatched free-memory probe: no real multi-GPU devices are needed.
 """
 
+import os
 import unittest
 from unittest import mock
 
@@ -202,6 +203,11 @@ class TestPullPoolIfFits(unittest.TestCase):
         # double-counted form would charge >= 5 x 16 x 6 = 480 retention-only
         detail = q._grouped_stack_bytes_detail(blk, "cuda:1")
         self.assertLess(detail["retention"], 480)
+        # AR_MOE_QDQ_RECOMPUTE keeps the 2-byte qdq output only, not the 4-byte fp32 values
+        with mock.patch.dict(os.environ, {"AR_MOE_QDQ_RECOMPUTE": "1"}):
+            recompute = q._grouped_stack_bytes_detail(blk, "cuda:1")
+        self.assertEqual(recompute["retention"] * 3, detail["retention"])
+        self.assertEqual(recompute["transient"], detail["transient"])
 
     def test_stacks_mode_gate_returns_dict_under_linear_loop_env(self):
         # explicit linear_loop env: the detail walk returns the zero DICT

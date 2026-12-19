@@ -158,7 +158,8 @@ def _grouped_stack_bytes_detail(block: torch.nn.Module, device: str, config: Any
     - retention (chunk-independent): autograd keeps EVERY chunk's stacked
       fp32 values (straight-through mask) and qdq output (GEMM backward) --
       6 B per weight element of the experts HOMED on the device, observed as
-      31 simultaneous 16-expert stacks on the OOMed lane;
+      31 simultaneous 16-expert stacks on the OOMed lane. With
+      AR_MOE_QDQ_RECOMPUTE only the qdq output stays (2 B);
     - transient (chunk-sized): the quant func streams the stacked chunk
       through several passes (~2x chunk bytes). Chunk size comes from the
       same source the grouped path uses (_qdq_chunk_size: AR_MOE_CHUNK or
@@ -235,7 +236,8 @@ def _grouped_stack_bytes_detail(block: torch.nn.Module, device: str, config: Any
             if not local_pairs:
                 continue
             elems = sum(int(w.numel()) for _l, w in local_pairs)
-            retention += elems * 6  # fp32 value stack + bf16 qdq output
+            # fp32 value stack + bf16 qdq output
+            retention += elems * (2 if _envs.AR_MOE_QDQ_RECOMPUTE else 6)
             try:
                 chunk = _qdq_chunk_size([l for l, _w in local_pairs])  # env/budget-aware; 0 = all
             except Exception as e:

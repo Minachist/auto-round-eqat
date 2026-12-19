@@ -393,6 +393,16 @@ AR_MOE_EXPERTS_IMPL=linear_loop python -m auto_round --model ... --device_map 0,
 AR_DISABLE_CROSS_DEVICE_SEARCH=1 python -m auto_round --model ... --iters 0
 ```
 
+### AR_MOE_QDQ_RECOMPUTE
+- **Description**: Runs the fused weight quantization of the grouped MoE tuning path under activation checkpointing. Until the backward pass, only the quantized weights stay in GPU memory, not the concatenated rounding values and the intermediates; the backward pass computes them again. With 256 experts of 2048x512 (W4, group size 128) over three RTX 3090, the peak of the fullest GPU went from 9.0 to 6.4 GiB, and one iteration took 17% longer. The results are the same.
+- **Default**: `0` (disabled)
+- **Valid Values**: `0` / `1`
+- **Usage**: Set it when the grouped path runs out of GPU memory, before a switch to `AR_MOE_EXPERTS_IMPL=linear_loop`.
+
+```bash
+AR_MOE_QDQ_RECOMPUTE=1 python -m auto_round --model ... --device_map 0,1,2
+```
+
 ### AR_RESUME_DIR
 - **Description**: When set to a directory path, the per-block tuning loop checkpoints its progress there after each completed block, and resumes from the first not-yet-completed block on a fresh run against the same directory -- instead of restarting the whole tuning pass from block 0 after a crash or kill. With `low_cpu_mem_usage` and no immediate saving, the tuned blocks are kept in `offload/` in this directory, so it needs free space for the whole model. The state is removed when the export has succeeded; after a failed export, a new run goes straight to the export. Use one directory per run: a run with a different model, scheme or dataset discards the state it finds. Not supported together with data parallel.
 - **Default**: unset (no resumability)

@@ -1181,6 +1181,32 @@ def test_qdq_chunking_is_bit_exact(monkeypatch):
         torch.testing.assert_close(chunked, full, rtol=0, atol=0, msg=f"chunk={chunk} diverged")
 
 
+@pytest.mark.parametrize("chunk", ["2", "auto"])
+def test_qdq_recompute_is_bit_exact(monkeypatch, chunk):
+    """AR_MOE_QDQ_RECOMPUTE replays the fused fake-quant in backward: same output, same tuning gradients."""
+    monkeypatch.setenv("AR_MOE_CHUNK", chunk)
+    hidden_states = torch.randn(NUM_TOKENS, HIDDEN)
+    index, weights = _make_routing()
+    results = []
+    for setting in ("0", "1"):
+        monkeypatch.setenv("AR_MOE_QDQ_RECOMPUTE", setting)
+        torch.manual_seed(32)
+        experts = _wrap_experts(_Experts())
+        saved = []
+        with torch.autograd.graph.saved_tensors_hooks(lambda t: (saved.append(t.numel()), t)[1], lambda t: t):
+            out = grouped_linear_experts_forward(experts, hidden_states, index, weights)
+        out.square().sum().backward()
+        grads = {name: param.grad for name, param in experts.named_parameters() if param.grad is not None}
+        results.append((out.detach(), grads, sum(saved)))
+
+    (out, grads, saved), (out_recompute, grads_recompute, saved_recompute) = results
+    assert torch.equal(out_recompute, out)
+    assert any("value" in name for name in grads) and grads_recompute.keys() == grads.keys()
+    for name, grad in grads.items():
+        assert torch.equal(grads_recompute[name], grad), name
+    assert saved_recompute < saved
+
+
 def test_qdq_chunk_size_parsing(monkeypatch):
     from auto_round.modeling.fused_moe import grouped_experts as ge
 
