@@ -268,3 +268,70 @@ class TestResumeIntegration:
         assert set(ref_tensors) == set(resumed_tensors)
         for k in ref_tensors:
             assert torch.equal(ref_tensors[k], resumed_tensors[k]), f"RNG resume mismatch on {k}"
+
+    @pytest.mark.parametrize("inplace", [True, False], ids=["immediate_saving", "offloaded_blocks"])
+    @pytest.mark.parametrize("scheme", ["W4A16", "MXFP4"])
+    def test_resume_exports_llm_compressor(self, tiny_opt_model_path, tmp_path, scheme, inplace):
+        """Blocks of an earlier process have no ``scale`` in memory: packed ones stay on meta, offloaded ones come
+        back from disk. Both exports must match an uninterrupted run, config included."""
+        import json
+
+        from safetensors.torch import load_file
+
+        pytest.importorskip("compressed_tensors")
+        model_path = tiny_opt_model_path
+        if not inplace:
+            # Offloading the blocks of a dense model needs disk streaming, which keeps the checkpoint's dtype; the
+            # CPU tunes in float32.
+            from transformers import AutoModelForCausalLM, AutoTokenizer
+
+            model_path = str(tmp_path / "model_fp32")
+            AutoModelForCausalLM.from_pretrained(tiny_opt_model_path, dtype=torch.float32).save_pretrained(model_path)
+            AutoTokenizer.from_pretrained(tiny_opt_model_path).save_pretrained(model_path)
+            os.environ["AR_DISK_STREAM_MODEL"] = "1"
+        generator = torch.Generator().manual_seed(777)
+        samples = [{"input_ids": torch.randint(1, 200, (1, 10), generator=generator)} for _ in range(4)]
+        loader = torch.utils.data.DataLoader(samples, batch_size=None)
+
+        def run(output_dir):
+            ar = AutoRound(
+                model=model_path,
+                scheme=scheme,
+                iters=2,
+                nsamples=4,
+                batch_size=2,
+                seqlen=10,
+                dataset=loader,
+                seed=42,
+                low_cpu_mem_usage=True,
+            )
+            _, folder = ar.quantize_and_save(output_dir=str(output_dir), format="llm_compressor", inplace=inplace)
+            assert ar.compress_context.is_immediate_saving is inplace
+            tensors = {}
+            for path in sorted(os.listdir(folder)):
+                if path.endswith(".safetensors"):
+                    tensors.update(load_file(os.path.join(folder, path)))
+            with open(os.path.join(folder, "config.json"), encoding="utf-8") as f:
+                return tensors, json.load(f)["quantization_config"]
+
+        reference, reference_config = run(tmp_path / "reference")
+
+        os.environ["AR_RESUME_DIR"] = str(tmp_path / "resume")
+        original_mark = ResumeState.mark_block_done
+
+        def crash_after_first_block(self, *args, **kwargs):
+            original_mark(self, *args, **kwargs)
+            raise RuntimeError("simulated crash")
+
+        with (
+            mock.patch.object(ResumeState, "mark_block_done", crash_after_first_block),
+            pytest.raises(RuntimeError, match="simulated crash"),
+        ):
+            run(tmp_path / "resumed")
+        resumed, resumed_config = run(tmp_path / "resumed")
+
+        assert resumed_config == reference_config
+        assert resumed.keys() == reference.keys()
+        for name, tensor in reference.items():
+            assert resumed[name].dtype == tensor.dtype, name
+            assert torch.equal(resumed[name], tensor), name

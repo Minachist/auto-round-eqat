@@ -101,6 +101,10 @@ def pack_layer(name, model, device=None):
         layer = wp_layer.orig_layer
         set_module(model, name, layer)
 
+    if layer.weight.device.type == "meta" and not hasattr(layer, "scale"):
+        # A resumed run with immediate saving: an earlier process packed this layer and its shard is already on disk.
+        return
+
     orig_device = layer.weight.device
     data_type = layer.data_type
     act_bits = layer.act_bits
@@ -381,6 +385,8 @@ def save_checkpoint(
         for n, m in model.named_modules():
             if type(m) in SUPPORTED_LAYER_TYPES:
                 layer = m
+                if layer.weight.device.type == "meta" and not hasattr(layer, "scale"):
+                    continue  # packed by an earlier process, see pack_layer
                 if hasattr(layer, "act_bits") and layer.act_bits < 8:
                     _set_input_global_scale(layer, n, act_data_type, model.device)
         # update fused input_global_scale

@@ -225,6 +225,28 @@ def _compress_and_set_format(layer, scheme, device=None):
     _compress_module(layer)
 
 
+def _restore_packed_layer_schemes(model):
+    """Attach the schemes of the layers that an earlier process of a resumed run packed.
+
+    With immediate saving, the packed weights of those layers are already in shards and the layers stay on meta in
+    this process. There is nothing to pack, but ``QuantizationConfig.from_pretrained`` lists every layer without a
+    scheme as not quantized. Attach what ``compress_module`` records.
+    """
+    from compressed_tensors.compressors.format import infer_module_format  # pylint: disable=E0401
+    from compressed_tensors.config import CompressionFormat  # pylint: disable=E0401
+    from compressed_tensors.quantization import QuantizationStatus  # pylint: disable=E0401
+
+    for layer in model.modules():
+        if type(layer) not in SUPPORTED_LAYER_TYPES or hasattr(layer, "quantization_scheme"):
+            continue
+        if layer.weight.device.type != "meta" or not check_to_quantized(layer):
+            continue
+        scheme = construct_ct_scheme(layer)
+        scheme.format = CompressionFormat(scheme.format or infer_module_format(type(layer), scheme))
+        layer.quantization_scheme = scheme
+        layer.quantization_status = QuantizationStatus.COMPRESSED
+
+
 def pack_layer(name, model, device=None):
     from compressed_tensors.quantization import QuantizationStatus, QuantizationType  # pylint: disable=E0401
 
@@ -378,6 +400,7 @@ def save_checkpoint(
 
     # generate q_weight
     device = get_major_device(device)
+    _restore_packed_layer_schemes(model)
     if not unsupported_meta_device(model):
         pack_layers(
             model, [n for n, _ in model.named_modules()], kwargs.get("_pack_layer") or pack_layer, device=device
