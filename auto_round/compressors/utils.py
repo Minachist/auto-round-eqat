@@ -375,6 +375,39 @@ def collect_best_params_local(block: torch.nn.Module) -> dict[str, Any]:
         return collect_best_params(block, "cpu")
 
 
+class PinnedBestParamsSnapshot:
+    """Best-params snapshot of a CUDA block in pinned host buffers, refreshed with asynchronous copies.
+
+    :func:`collect_best_params` waits for the copy of every tuning parameter into new pageable memory, each time the
+    loss improves. This keeps one set of pinned buffers for the block and only queues the copies. Each copy runs on the
+    stream of its parameter, before the optimizer step that is queued next, so the values are the same. The buffers
+    are valid after :meth:`wait`; the next :meth:`collect` overwrites them.
+    """
+
+    def __init__(self):
+        self._buffers: dict[str, dict[str, torch.Tensor]] = {}
+        self._devices: set[torch.device] = set()
+
+    def collect(self, block: torch.nn.Module) -> dict[str, Any]:
+        for name, params in _wrapper_param_dicts(block):
+            buffers = self._buffers.setdefault(name, {})
+            for key, param in params.items():
+                source = param.data
+                on_cuda = source.device.type == "cuda"
+                if key not in buffers:
+                    buffers[key] = torch.empty(source.shape, dtype=source.dtype, pin_memory=on_cuda)
+                buffers[key].copy_(source, non_blocking=on_cuda)
+                if on_cuda:
+                    self._devices.add(source.device)
+        return self._buffers[""] if hasattr(block, "orig_layer") else self._buffers
+
+    def wait(self) -> None:
+        """Wait until the queued copies are in the buffers."""
+        for device in self._devices:
+            torch.cuda.synchronize(device)
+        self._devices.clear()
+
+
 def accel_mem_get_info(device: "str | torch.device | None") -> tuple[int, int] | None:
     """``(free_bytes, total_bytes)`` for an accelerator device, or ``None``.
 

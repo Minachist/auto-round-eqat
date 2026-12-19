@@ -599,6 +599,9 @@ class SignRoundQuantizer(LFQMixin, BaseQuantizer):
             ),
         )
 
+        # The TEQ refinement restores and copies snapshots inside the loop.
+        tuning_session.read_best_params_after_close = teq_mode is None
+
         # Calibration batches padded only to their own longest row cache samples of
         # different lengths; then every forward chunk is drawn from one length.
         sample_lengths = calibration_sample_lengths(active_inputs, self.calibration_context.batch_dim or 0)

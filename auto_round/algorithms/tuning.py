@@ -19,7 +19,7 @@ import torch
 
 from auto_round.algorithms.block_runner import BlockForwardRunner
 from auto_round.algorithms.tuning_cache import resolve_tuning_cache_cls
-from auto_round.compressors.utils import IndexSampler, snapshot_best_params
+from auto_round.compressors.utils import IndexSampler, PinnedBestParamsSnapshot, snapshot_best_params
 from auto_round.utils.device_manager import device_manager
 
 
@@ -69,6 +69,10 @@ class BlockTuningSession:
             device if compress_context.low_gpu_mem_usage and not str(device).startswith("cpu") else None
         )
         self._cache = None
+        # Set by a tuning loop that reads a best-params snapshot only after the session is closed. A snapshot of a
+        # CUDA block that goes to the host is then copied asynchronously.
+        self.read_best_params_after_close = False
+        self._pinned_snapshot = None
         self._cache_factory = None
         self._warmup_iterations = 0
         self._state = "new"
@@ -128,6 +132,8 @@ class BlockTuningSession:
         self._state = "closed"
         if self._cache is not None:
             self._cache.close()
+        if self._pinned_snapshot is not None:
+            self._pinned_snapshot.wait()
 
     def _require_active(self):
         if self._state != "active":
@@ -188,4 +194,12 @@ class BlockTuningSession:
         self._require_active()
         if self._cache is not None and self._cache.best is not None:
             return self._cache.collect_best_params()
+        if (
+            self.read_best_params_after_close
+            and torch.device(self.cache_device).type == "cpu"
+            and torch.device(self.device).type == "cuda"
+        ):
+            if self._pinned_snapshot is None:
+                self._pinned_snapshot = PinnedBestParamsSnapshot()
+            return self._pinned_snapshot.collect(self.block)
         return snapshot_best_params(self.block, self.cache_device)

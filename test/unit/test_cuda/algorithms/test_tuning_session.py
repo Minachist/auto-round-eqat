@@ -419,3 +419,42 @@ def test_quantize_block_closes_staging_before_lfq_downstream(monkeypatch, quanti
         with pytest.raises(RuntimeError, match="injected integration failure"):
             run()
     assert events == ([0, 1] if exit_kind == "pull" else ["cache", 0, 1])
+
+
+@requires_cuda
+def test_async_snapshot_holds_the_values_before_the_next_step(tuning_args):
+    """The copies are only queued, so each must read its parameter before the in-place update that follows it."""
+    devices = [f"cuda:{i}" for i in range(min(2, torch.cuda.device_count()))]
+
+    class Wrapper(torch.nn.Module):
+        def __init__(self, device):
+            super().__init__()
+            self.orig_layer = torch.nn.Identity()
+            self.params = {
+                "value": torch.nn.Parameter(torch.zeros(2048, 8192, device=device)),
+                "min_scale": torch.nn.Parameter(torch.ones(4, dtype=torch.float16, device=device)),
+            }
+
+    block = torch.nn.ModuleDict({str(i): Wrapper(device) for i, device in enumerate(devices)})
+    session = BlockTuningSession(block, **tuning_args)
+    session.read_best_params_after_close = True
+    with session:
+        buffers = None
+        for step in range(1, 4):
+            for wrapper in block.values():
+                for _ in range(20):  # keep the stream busy, so that the host is ahead of it
+                    wrapper.params["value"].data.add_(0.05)
+                wrapper.params["value"].data.fill_(step)
+            best = session.collect_best_params()
+            expected = snapshot_best_params(block, "cpu") if step == 3 else None
+            assert buffers is None or best[str(0)]["value"] is buffers, "the buffers must be reused"
+            buffers = best[str(0)]["value"]
+            for wrapper in block.values():
+                wrapper.params["value"].data.add_(100)
+                wrapper.params["min_scale"].data.mul_(2)
+    assert best.keys() == expected.keys()
+    for name, params in expected.items():
+        assert best[name].keys() == params.keys()
+        for key, tensor in params.items():
+            assert best[name][key].is_pinned() and best[name][key].dtype == tensor.dtype
+            assert torch.equal(best[name][key], tensor), f"{name}.{key}"
