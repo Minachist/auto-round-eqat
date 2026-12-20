@@ -47,6 +47,7 @@ from auto_round.algorithms.quantization.e2e_qp.qwen4_moe import (
     Rows,
     TeacherCache,
     ct_codes_to_kernel,
+    dequantize_frozen,
     host_register,
     policy_record,
     set_module,
@@ -513,10 +514,7 @@ def _head_and_embed(W: ML5Weights, Wb: ML5Weights, largs: dict, K) -> dict[str, 
             continue
         bits, gs, _ = largs[n]
         shape = W.get_raw(n + ".weight_shape").tolist()
-        q = QLin(shape[0], shape[1], bits, gs, W.get_raw(n + ".weight_scale"), n)
-        q.packed = ct_codes_to_kernel(K, W.get_raw(n + ".weight_packed"), bits, shape)
-        with torch.no_grad():
-            out[n] = K.dq_forward(q.packed, q.zoff, q.scale(), q.cbits, gs, shape[1], out_dtype=BF16)
+        out[n] = dequantize_frozen(K, W.get_raw(n + ".weight_packed"), W.get_raw(n + ".weight_scale"), bits, gs, shape)
     return out
 
 

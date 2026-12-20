@@ -274,6 +274,40 @@ def test_qwen4_student_reads_a_bf16_head_and_embedding(tmp_path):
     assert torch.equal(got[Q.PFX + "embed_tokens"], emb) and torch.equal(got["lm_head"], head)
 
 
+@pytest.mark.parametrize("family", ["qwen4_moe", "mistral_large5"])
+def test_student_reads_a_quantized_head_and_embedding_with_the_stored_scale(tmp_path, monkeypatch, family):
+    """ct_finalize writes their scales in bf16, and fp16 cannot hold the small ones: they must not pass through it."""
+    import importlib
+
+    from compressed_tensors.compressors.pack_quantized import pack_to_int32
+
+    from auto_round.algorithms.quantization.block_ap import kernels as K
+    from auto_round.algorithms.quantization.e2e_qp import qwen4_moe as Q
+
+    monkeypatch.setattr(Q, "DEV", torch.device("cpu"))
+    monkeypatch.setattr(Q, "_ZOFF", {})
+    mod = importlib.import_module(f"auto_round.algorithms.quantization.e2e_qp.{family}")
+    gen = torch.Generator().manual_seed(0)
+    rows, cols, gs = 6, 64, 32
+    tensors, want = {}, {}
+    for name in (mod.PFX + "embed_tokens", "lm_head"):
+        codes = torch.randint(-128, 128, (rows, cols), dtype=torch.int8, generator=gen)
+        scale = (torch.rand(rows, cols // gs, generator=gen) * 1e-5 + 1e-6).bfloat16()
+        assert not torch.equal(scale.float(), scale.half().float())  # fp16 would show
+        tensors[name + ".weight_packed"] = pack_to_int32(codes, 8)
+        tensors[name + ".weight_scale"] = scale
+        tensors[name + ".weight_shape"] = torch.tensor([rows, cols])
+        want[name] = (codes.float() * scale.float().repeat_interleave(gs, dim=1)).bfloat16()
+    _safetensors(tmp_path / "model.safetensors", tensors)
+    largs = dict.fromkeys(want, (8, gs, True))
+    if family == "qwen4_moe":
+        got = mod.head_and_embed(mod.Weights(str(tmp_path)), largs, K)
+    else:
+        reader = mod.ML5Weights(str(tmp_path))
+        got = mod._head_and_embed(reader, reader, largs, K)
+    assert all(torch.equal(got[name], want[name]) for name in want)
+
+
 def test_refine_dispatches_qwen4_and_refuses_dense_only_settings(tmp_path):
     from auto_round.algorithms.quantization.e2e_qp import qwen4_moe as Q
     from auto_round.algorithms.quantization.e2e_qp.config import E2EQPConfig, resolve_defaults

@@ -535,6 +535,14 @@ def ct_codes_to_kernel(K, packed_i32: torch.Tensor, bits: int, shape) -> torch.T
     return K.pack_codes(codes, K.container_bits(bits))
 
 
+def dequantize_frozen(K, packed_i32: torch.Tensor, scale: torch.Tensor, bits: int, gs: int, shape) -> torch.Tensor:
+    """The bf16 weight of a symmetric tensor that stays frozen, from its scale as stored. QLin rounds the scale to
+    STE_DTYPE, as the export of a trained scale does; ct_finalize writes bf16 scales, which fp16 cannot always hold."""
+    codes = ct_codes_to_kernel(K, packed_i32, bits, shape)
+    s, zoff = scale.to(DEV).float(), zoff_for(scale.shape, 2 ** (bits - 1))
+    return K.dq_forward(codes, zoff, s, K.container_bits(bits), gs, shape[1], out_dtype=BF16)
+
+
 class QLin(nn.Module):
     """A dense quantized Linear: fixed integers (``packed``: a view of the layer's slot, or resident), trained log|s|."""
 
@@ -728,10 +736,7 @@ def head_and_embed(W: Weights, largs: dict, K) -> dict[str, torch.Tensor]:
             continue
         bits, gs, _ = largs[n]
         shape = W.get(n + ".weight_shape").tolist()
-        q = QLin(shape[0], shape[1], bits, gs, W.get(n + ".weight_scale"), n)
-        q.packed = ct_codes_to_kernel(K, W.get(n + ".weight_packed"), bits, shape)
-        with torch.no_grad():
-            out[n] = K.dq_forward(q.packed, q.zoff, q.scale(), q.cbits, gs, shape[1], out_dtype=BF16)
+        out[n] = dequantize_frozen(K, W.get(n + ".weight_packed"), W.get(n + ".weight_scale"), bits, gs, shape)
     return out
 
 
