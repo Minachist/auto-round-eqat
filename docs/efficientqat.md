@@ -203,9 +203,41 @@ Qwen4-35B-A3B on three 24 GB GPUs:
   the MTP weights copied from the original model, and the tokenizer files.
 * `refine` reads a `.npz` and keeps the held-out rows that it marks (`--val_from_rows`).
 
+## Finishing a checkpoint of another model
+
+AutoRound writes the modules that it loads. A model can have other parts (a vision or audio tower, an MTP head), other
+tensor names in the serving engine, or a config file of its own. The JSON file of `--ct_finalize` describes them, so a
+new model usually needs a new JSON file and no new code. Start from a file in `examples/EfficientQAT/`:
+
+| Step | Use |
+|---|---|
+| `splice` | Bring a part from the original model, by name prefix. `drop` leaves tensors out, and `quantize` gives a bit width and a group size for each name pattern. |
+| `check_source` | Stop if a tensor of the original is not in the output. Declare the tensors that the output has under other names (`exported`) and the ones that you leave out (`dropped`). |
+| `rename` | Give the tensors the names that the engine loads. |
+| `engine_config` | Write the quantization into a file other than `config.json`. `modules` gives the engine's module names where they differ from the tensor names. |
+
+`mistral5_w3g64_ct_finalize.json` uses all four:
+
+```json
+"splice": {
+  "vision": ["vision_encoder.", "patch_merger."],
+  "mtp": {
+    "prefixes": ["mtp_"],
+    "drop": ["\\.qscale_weight$"],
+    "quantize": {"\\.experts\\.\\d+\\.": {"bits": 4, "group_size": 32, "full_range": true}}
+  }
+}
+```
+
+`check_source` does not compare the tensors that you declare as `exported`. Keep those patterns narrow. Code is still
+necessary for a model class that transformers does not have, for stage 2 of a new MoE architecture, and for an original
+in a weight format other than floating point, FP8 or MXFP4 (add a reader to `_SOURCE_FORMATS` in `finalize.py`). The
+module docstring of `auto_round/export/formats/compressed_tensors/finalize.py` lists all the steps.
+
 ## Mistral 5
 
-Only the text model is quantized. The vision encoder and the MTP layers are not in the output.
+Only the text model is trained. `--ct_finalize` adds the vision encoder (BF16) and the MTP head (RTN), and it writes
+the quantization into `params.json`, the file that vLLM reads with `--config-format mistral`. `refine` keeps all of them.
 
 Mistral publishes the model in its own format (`params.json`, `consolidated-*.safetensors`). AutoRound also needs a
 `config.json` in that directory. Write it once:
@@ -233,7 +265,7 @@ torchrun --nproc_per_node=3 -m auto_round quantize NemoChonk \
 Keep the `rename` step of that `--ct_finalize` file. It gives the routed experts and the convolutions the names that
 vLLM loads (`w1` and `w2` in place of `up_proj` and `down_proj`). vLLM can skip tensors with other names without an
 error, and then the output of the model is wrong. `refine` and `eval --kld_dataset` read both spellings, and `refine`
-keeps the names of its input. To rename a checkpoint that was written without this step:
+keeps the names of its input. To finish a checkpoint that was written without these steps:
 
 ```bash
 python -m auto_round.export.formats.compressed_tensors.finalize --src old --out new --source NemoChonk \

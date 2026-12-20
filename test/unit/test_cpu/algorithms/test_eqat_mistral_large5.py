@@ -16,6 +16,7 @@ causality and sparse attention, expert parallel, and the names vLLM loads."""
 
 import json
 import os
+import re
 from pathlib import Path
 from test.mistral5_helpers import TOPK, tiny_config, write_export, write_source
 
@@ -118,7 +119,9 @@ def test_disk_stream_reads_the_published_layout(tmp_path, monkeypatch):
             want = M.dequantize_mxfp4_e8m0(want, source[sk])
             used.add(sk)
         assert not p.is_meta and torch.equal(p.float(), want.float()), name
-    assert used == set(source)  # every tensor of the checkpoint has a place
+    # every tensor that the example's ct_finalize declares as exported by the text model has a place in it
+    (exported,) = json.loads(FINALIZE.read_text())["check_source"]["exported"]
+    assert used == {n for n in source if re.search(exported, n)}
 
 
 def _random_model(**overrides):
@@ -227,7 +230,11 @@ def test_finalized_checkpoint_has_the_names_vllm_loads(tmp_path):
     main([*args, "--device", "cpu", "--config", str(FINALIZE)])
     after = _tensors(tmp_path / "done")
     assert set(after) == _names(tmp_path / "done") and set(before) == _names(tmp_path / "export")
-    assert not [n for n in after if ".experts." in n and "_proj" in n or n.endswith("_conv1d")]
+    assert not [n for n in after if ".experts." in n and "_proj" in n or n.endswith(("_conv1d", "qscale_weight"))]
+    source = _tensors(tmp_path / "src")
+    vision = [n for n in source if n.startswith(("vision_", "patch_merger.", "pre_mm_projector_norm."))]
+    assert len(vision) == 5 and all(torch.equal(after[n], source[n]) for n in vision)
+    assert "mtp_layers.0.experts.1.w2.weight_packed" in after and "mtp_linear.weight" in after
     assert "model.layers.1.mlp.experts.5.w2.weight_packed" in after
     assert "model.layers.1.mlp.routed_expert_up_proj.weight" in after  # not a routed expert: keeps its name
     assert "model.layers.0.self_attn.q_conv1d.weight" in after
@@ -239,6 +246,23 @@ def test_finalized_checkpoint_has_the_names_vllm_loads(tmp_path):
     assert groups[3] == [r"re:(model|language_model)\..*\.mlp\.experts\..*"]
     assert "model.layers.0.mlp.w1" in groups[8] and "lm_head" not in quant["ignore"]
     assert (tmp_path / "done" / "tekken.json").exists()
+    # what vLLM reads: its own module names, the layer of the MTP head after the 40 of the published model
+    params = json.loads((tmp_path / "done" / "params.json").read_text())
+    assert "converted" not in params and params["dim"] == 256
+    targets = {
+        (g["weights"]["num_bits"], g["weights"]["group_size"]): g["targets"]
+        for g in params["quantization"]["config_groups"].values()
+    }
+
+    def schemes(name):
+        return [k for k, group in targets.items() if any(re.match(x[3:], name) for x in group)]
+
+    for parent in ("", "language_model."):
+        assert schemes(parent + "model.layers.1.mlp.experts.0.w1") == [(3, 64)]
+        assert schemes(parent + "model.layers.40.mlp.experts.0.w1") == [(4, 32)]
+        assert schemes(parent + "model.layers.40.self_attn.o_proj") == [(8, 128)]
+        assert schemes(parent + "lm_head") == [(8, 128)]
+        assert not schemes(parent + "model.layers.40.mlp.gate") and not schemes(parent + "model.eagle_linear")
     # the reader of refine and the evaluation sees the same tensors under both spellings
     old, new = ML5Weights(str(tmp_path / "export"), cfg), ML5Weights(str(tmp_path / "done"), cfg)
     assert set(same) <= set(new.keys()) and all(torch.equal(old.get_raw(n), new.get_raw(n)) for n in same)

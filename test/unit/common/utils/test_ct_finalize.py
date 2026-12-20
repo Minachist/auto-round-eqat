@@ -323,3 +323,169 @@ def test_source_may_be_in_mistral_format(dirs):
     (src / "consolidated.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
     finalize_checkpoint(str(out), source_dir=str(src), device="cpu", mtp={"bits": 8, "group_size": 128})
     assert "mtp.layers.0.mlp.down_proj.weight_packed" in _names(out)
+
+
+# ---- parts of an original that AutoRound does not export, for models this module knows nothing about ----
+
+DRAFT = {
+    "prefixes": ["draft."],
+    "drop": [r"\.calib$"],
+    "quantize": {
+        r"\.experts\.\d+\.": {"bits": 4, "group_size": 32, "full_range": True},
+        r"\.proj$": {"bits": 8, "group_size": 128},
+    },
+}
+
+
+@pytest.fixture
+def speech(tmp_path):
+    """A made-up model: audio tower in BF16, a draft head with MXFP4 experts and one FP8 linear, engine.json."""
+    torch.manual_seed(0)
+    src, out = tmp_path / "speech", tmp_path / "speech-export"
+    src.mkdir(), out.mkdir()
+    base = {
+        "blocks.0.q.weight": torch.randn(H, H, dtype=torch.bfloat16),
+        "audio.layers.0.q.weight": torch.randn(H, H, dtype=torch.bfloat16),
+        "audio.norm.weight": torch.ones(H, dtype=torch.bfloat16),
+        "draft.0.proj.weight": torch.randint(0, 100, (H, H), dtype=torch.uint8).view(torch.float8_e4m3fn),
+        "draft.0.proj.weight_scale_inv": torch.full((H, 1), 0.5),
+        "draft.0.proj.calib": torch.ones(1),
+        "draft.0.norm.weight": torch.ones(H, dtype=torch.bfloat16),
+    }
+    for e in range(2):
+        base[f"draft.0.experts.{e}.up.weight"] = torch.randint(0, 256, (H, H // 2), dtype=torch.uint8)
+        base[f"draft.0.experts.{e}.up.weight_scale"] = torch.randint(120, 125, (H, H // 32), dtype=torch.uint8)
+    save_file(base, str(src / "model.safetensors"))
+    (src / "engine.json").write_text('{"dim": 256, "stale": 1, "q": "old"}')
+    export = {
+        **{f"model.layers.{i}.q.{k}": v for i, gs in ((0, 128), (1, 128)) for k, v in _packed(H, H, 4, gs).items()},
+        "model.layers.2.q.weight": torch.randn(H, H, dtype=torch.bfloat16),
+        # what AutoRound's own copy of missing tensors leaves: raw tensors under the names of the packed ones
+        "draft.0.experts.0.up.weight": base["draft.0.experts.0.up.weight"],
+        "draft.0.experts.0.up.weight_scale": base["draft.0.experts.0.up.weight_scale"],
+        "draft.0.proj.calib": base["draft.0.proj.calib"],
+    }
+    save_file(export, str(out / "model.safetensors"))
+    quant = {"quant_method": "compressed-tensors", "config_groups": {"group_0": _group(4, 128, ["Linear"])}}
+    (out / "config.json").write_text(json.dumps({"quantization_config": {**quant, "ignore": ["lm_head"]}}))
+    return src, out, base
+
+
+def _finish(src, out, **over):
+    cfg = {
+        "splice": {"audio": ["audio."], "draft": DRAFT},
+        "check_source": {"exported": [r"^blocks\."]},
+        "copy_files": ["engine.json"],
+        "engine_config": {
+            "file": "engine.json",
+            "key": "q",
+            "modules": {r"^draft\.0\.": "model.layers.3."},
+            "ignore": ["re:extra"],
+            "remove": ["stale"],
+        },
+    }
+    finalize_checkpoint(str(out), source_dir=str(src), device="cpu", **{**cfg, **over})
+
+
+def _scheme_of(quant, name):
+    """As vLLM does: ignore first, then the first target that matches."""
+    import re
+
+    if any(re.match(x[3:], name) for x in quant["ignore"]):
+        return None
+    for group in quant["config_groups"].values():
+        if any(re.match(x[3:], name) for x in group["targets"]):
+            return group["weights"]["num_bits"], group["weights"]["group_size"]
+    return None
+
+
+def test_parts_of_an_unknown_model_by_config_only(speech):
+    from compressed_tensors.compressors.pack_quantized.helpers import unpack_from_int32
+
+    from auto_round.modeling.mistral_large5 import dequantize_mxfp4_e8m0
+
+    src, out, base = speech
+    _finish(src, out)
+    got = _read(out)
+    assert set(got) == set(_names(out))
+    assert torch.equal(got["audio.layers.0.q.weight"], base["audio.layers.0.q.weight"])
+    assert "draft.0.norm.weight" in got
+    assert not [n for n in got if n.endswith((".calib", "scale_inv")) or n == "draft.0.proj.weight"]
+
+    def restored(stem, bits):
+        scale = got[f"{stem}.weight_scale"].float()
+        codes = unpack_from_int32(got[f"{stem}.weight_packed"], bits, torch.Size((H, H))).float()
+        return codes * scale.repeat_interleave(H // scale.shape[1], 1), scale.repeat_interleave(H // scale.shape[1], 1)
+
+    for e in range(2):
+        stem = f"draft.0.experts.{e}.up"
+        assert f"{stem}.weight" not in got and got[f"{stem}.weight_scale"].dtype == torch.float16
+        want = dequantize_mxfp4_e8m0(base[f"{stem}.weight"], base[f"{stem}.weight_scale"], torch.float32)
+        back, scale = restored(stem, 4)
+        # one step at the far end of the signed range, half a step elsewhere
+        assert ((back - want).abs() <= scale.abs() * 1.001).all()
+        assert (back - want).abs().mean() < scale.abs().mean() / 2
+        groups = want.view(H, -1, 32)
+        side = torch.where(groups.amax(-1) < -groups.amin(-1), 1.0, -1.0)
+        assert torch.equal(got[f"{stem}.weight_scale"].float().sign(), side)
+    back, scale = restored("draft.0.proj", 8)
+    off = (back - base["draft.0.proj.weight"].float() * 0.5).abs()
+    assert (off <= scale * 1.01).all() and off.mean() < scale.mean() * 0.3  # the bf16 scale moves large codes a little
+
+    engine = json.loads((out / "engine.json").read_text())
+    assert "stale" not in engine and engine["dim"] == 256
+    q = engine["q"]
+    for parent in ("", "wrapper."):
+        assert _scheme_of(q, parent + "model.layers.0.q") == (4, 128)
+        assert _scheme_of(q, parent + "model.layers.2.q") is None  # kept in BF16, between quantized siblings
+        assert _scheme_of(q, parent + "model.layers.3.experts.1.up") == (4, 32)
+        assert _scheme_of(q, parent + "model.layers.3.proj") == (8, 128)
+        assert _scheme_of(q, parent + "audio.layers.0.q") is None
+    targets = [t for g in q["config_groups"].values() for t in g["targets"]]
+    assert "re:extra" in q["ignore"] and not [t for t in targets if "draft" in t]
+    # config.json keeps the names of the tensors
+    own = json.loads((out / "config.json").read_text())["quantization_config"]["config_groups"].values()
+    assert any("draft.0.proj" in g["targets"] for g in own)
+
+    before = {k: v.clone() for k, v in got.items()}
+    _finish(src, out)  # a second run changes nothing
+    again = _read(out)
+    assert set(again) == set(before) and all(torch.equal(again[k], before[k]) for k in before)
+
+
+def test_a_part_that_was_forgotten_stops_the_step(speech):
+    src, out, _ = speech
+    with pytest.raises(ValueError, match=r"2 tensors.*audio\.layers\.\*\.q\.weight \(x1\)"):
+        _finish(src, out, splice={"draft": DRAFT})
+    _finish(src, out, splice={"draft": DRAFT}, check_source={"exported": [r"^blocks\."], "dropped": [r"^audio\."]})
+
+
+def test_configs_that_do_nothing_are_refused(speech):
+    src, out, _ = speech
+    cases = [
+        ({"splice": {"x": {"prefixes": ["typo."]}}}, r"no tensor \['typo\.'\]"),
+        ({"splice": {"x": {**DRAFT, "quantize": {"typo": {"bits": 4}}}}}, "no weight is quantized by.*typo"),
+        ({"splice": {"x": {**DRAFT, "quant": {}}}}, "unknown keys"),
+        ({"engine_config": {"file": "engine.json", "key": "q", "modules": {"typo": "x"}}}, "no module matches"),
+        ({"engine_config": {"file": "none.json", "key": "q"}}, "no none.json"),
+    ]
+    for over, message in cases:
+        with pytest.raises(ValueError, match=message):
+            _finish(src, out, **over)
+
+
+def test_an_unreadable_source_format_is_refused(speech, tmp_path):
+    src, out, base = speech
+    base["draft.0.experts.0.up.weight_scale"] = torch.ones(H, 3)
+    save_file(base, str(src / "model.safetensors"))
+    with pytest.raises(ValueError, match="cannot read draft.0.experts.0.up.weight"):
+        _finish(src, out)
+
+
+def test_module_patterns_refuse_siblings_of_two_schemes():
+    from auto_round.export.formats.compressed_tensors.finalize import _module_patterns
+
+    with pytest.raises(ValueError, match="differ in scheme"):
+        _module_patterns({"layers.0.experts.0.w1": (4, 32, True), "layers.0.experts.1.w1": (3, 64, True)})
+    with pytest.raises(ValueError, match="more than one scheme"):
+        _module_patterns({"layers.0.q": (4, 32, True), "model.layers.0.q": None})

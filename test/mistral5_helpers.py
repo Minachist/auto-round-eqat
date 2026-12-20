@@ -61,6 +61,36 @@ def tekken(path):
     path.write_text(json.dumps(data))
 
 
+def _other_parts(config, gen):
+    """The tensors of the vision encoder and of the MTP head, which the text model does not have."""
+
+    def bf16(*shape):
+        return (torch.randn(shape, generator=gen) * 0.1).bfloat16()
+
+    h, inter, latent = config.hidden_size, config.moe_intermediate_size, config.moe_latent_size
+    out = {
+        "vision_encoder.patch_conv.weight": bf16(32, 3, 2, 2),
+        "vision_encoder.transformer.layers.0.attention.wq.weight": bf16(32, 32),
+        "patch_merger.merging_layer.weight": bf16(32, 128),
+        "pre_mm_projector_norm.weight": bf16(32),
+        "vision_language_adapter.w_in.weight": bf16(h, 32),
+        "mtp_linear.weight": bf16(h, 2 * h),
+        "mtp_linear.qscale_weight": torch.ones(h, 2 * h // 32),
+        "mtp_norm.weight": bf16(h),
+        "mtp_layers.0.gate.weight": bf16(2, h),
+        "mtp_layers.0.attention.wo.weight": bf16(h, h),
+        "mtp_layers.0.attention.wo.qscale_weight": torch.ones(h, h // 32),
+        "mtp_layers.0.attention.indexer.wk.weight": bf16(16, h),
+        "mtp_layers.0.shared_experts.w1.weight": bf16(inter, h),
+    }
+    for e in range(2):
+        for proj, rows, cols in (("w1", inter, latent), ("w2", latent, inter)):
+            stem = f"mtp_layers.0.experts.{e}.{proj}"
+            out[f"{stem}.weight"] = torch.randint(0, 256, (rows, cols // 2), dtype=torch.uint8, generator=gen)
+            out[f"{stem}.weight_scale"] = torch.randint(118, 122, (rows, cols // 32), dtype=torch.uint8, generator=gen)
+    return out
+
+
 def write_source(directory, config, seed=0):
     """The published layout: consolidated-*.safetensors, routed experts in MXFP4. Returns the tensors by file name."""
     from auto_round.modeling.mistral_large5 import MistralLarge5ForCausalLM, MistralLarge5KeyMapper
@@ -84,6 +114,7 @@ def write_source(directory, config, seed=0):
             out[wk] = (1 + 0.1 * torch.randn(p.shape, generator=gen)).bfloat16()
         else:
             out[wk] = (0.1 * torch.randn(p.shape, generator=gen)).bfloat16()
+    out.update(_other_parts(config, gen))
     names = sorted(out)
     weight_map = {}
     for i in range(2):
@@ -94,7 +125,7 @@ def write_source(directory, config, seed=0):
     (directory / "consolidated.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
     config.save_pretrained(directory)
     tekken(directory / "tekken.json")
-    (directory / "params.json").write_text("{}")
+    (directory / "params.json").write_text(json.dumps({"dim": config.hidden_size, "converted": {"x": True}}))
     return out
 
 

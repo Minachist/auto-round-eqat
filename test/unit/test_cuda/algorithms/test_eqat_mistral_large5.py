@@ -189,4 +189,12 @@ def test_refine_lowers_the_kl_and_keeps_the_names(checkpoints, tmp_path):
             else:
                 assert torch.equal(t, parent.get_tensor(k)), k
         assert changed > 40  # of 49
+    # the vision encoder, the MTP head and params.json come along
+    others = [p.name for p in (d / "new").glob("model-extra-*.safetensors")]
+    assert {n.split("-")[2] for n in others} == {"vision", "mtp"}
+    for name in others:
+        with safe_open(str(d / "new" / name), "pt") as f, safe_open(str(tmp_path / "new" / name), "pt") as g:
+            assert set(f.keys()) == set(g.keys())
+            assert all(torch.equal(f.get_tensor(k), g.get_tensor(k)) for k in f.keys())
+    assert (tmp_path / "new" / "params.json").read_bytes() == (d / "new" / "params.json").read_bytes()
     assert (tmp_path / "new" / "config.json").read_bytes() == (d / "new" / "config.json").read_bytes()

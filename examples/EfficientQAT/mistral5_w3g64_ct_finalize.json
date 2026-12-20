@@ -12,6 +12,39 @@
    "sym": true
   }
  },
+ "splice": {
+  "vision": [
+   "vision_encoder.",
+   "patch_merger.",
+   "pre_mm_projector_norm.",
+   "vision_language_adapter."
+  ],
+  "mtp": {
+   "prefixes": [
+    "mtp_"
+   ],
+   "drop": [
+    "\\.qscale_weight$"
+   ],
+   "quantize": {
+    "^mtp_layers\\.\\d+\\.experts\\.\\d+\\.w[12]$": {
+     "bits": 4,
+     "group_size": 32,
+     "full_range": true
+    },
+    "^mtp_layers\\.\\d+\\.(attention\\.w[qkvo]|shared_experts\\.w[12])$": {
+     "bits": 8,
+     "group_size": 128,
+     "full_range": true
+    }
+   }
+  }
+ },
+ "check_source": {
+  "exported": [
+   "^(layers|norm|output|tok_embeddings|wide_residual_readout)\\."
+  ]
+ },
  "rename": {
   "^(model\\.layers\\.\\d+\\.mlp\\.experts\\.\\d+)\\.up_proj\\.": "\\1.w1.",
   "^(model\\.layers\\.\\d+\\.mlp\\.experts\\.\\d+)\\.down_proj\\.": "\\1.w2.",
@@ -22,5 +55,21 @@
   "tekken.json",
   "LICENSE.md"
  ],
- "restore_config": true
+ "restore_config": true,
+ "engine_config": {
+  "file": "params.json",
+  "key": "quantization",
+  "modules": {
+   "^mtp_layers\\.0\\.attention\\.wo$": "model.layers.40.self_attn.o_proj",
+   "^mtp_layers\\.0\\.attention\\.": "model.layers.40.self_attn.",
+   "^mtp_layers\\.0\\.": "model.layers.40.mlp.",
+   "^mtp_linear$": "model.eagle_linear"
+  },
+  "ignore": [
+   "re:(?:.*\\.)?(vision_encoder|patch_merger|pre_mm_projector_norm|vision_language_adapter)\\..*"
+  ],
+  "remove": [
+   "converted"
+  ]
+ }
 }

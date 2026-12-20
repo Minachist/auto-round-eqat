@@ -35,11 +35,19 @@ Steps, each optional (keys of the config dict):
                   instantiates them, so AutoRound exports them in BF16.
 ``splice``        copy tensors missing from the export out of the original checkpoint,
                   by name prefix (``["model.language_model.layers.1.ple.ple_embedding.ngram_embedding."]``).
+                  ``{tag: [prefixes]}`` names the shards ``model-extra-<tag>-*``. A part that needs more than a copy is
+                  ``{tag: {"prefixes": [...], "drop": [regex], "quantize": {regex: {"bits": 4, "group_size": 32}}}}``:
+                  ``drop`` leaves tensors out, ``quantize`` RTN-quantizes the weights whose module name matches (the
+                  first rule that matches counts; MXFP4 and FP8 originals are converted to BF16 first). With
+                  ``"full_range": true`` in a rule the scales are signed and fp16, like those AutoRound trains.
                   ``splice_link_from`` (or ``--splice-link-from``): a finished export whose shard of the
                   same name holds the same tensors is hardlinked instead (checked byte for byte).
 ``rename``        rename tensors to the names the serving engine loads: ``{regex: replacement}``, applied in order
                   with ``re.sub`` to every tensor name, the index, and the module names in quantization_config
                   (``{"(\\.mlp\\.experts\\.\\d+)\\.up_proj\\.": "\\1.w1."}``). The data are copied as they are.
+``check_source``  stop when a module of the original is neither in the export nor declared, e.g. a vision tower nobody
+                  copied. ``true``, or ``{"exported": [regex], "dropped": [regex]}``: tensors that the export
+                  holds under other names, and tensors left out on purpose (``drop`` of a splice part counts too).
 ``copy_files``    byte-copy these files from the original (``save_pretrained`` rewrites
                   generation_config.json and drops ``processor_class``).
 ``copy_dirs``     copy these directories from the original (e.g. a second tokenizer).
@@ -52,6 +60,10 @@ Steps, each optional (keys of the config dict):
                   layer-index regex, embed/lm_head as ``re:`` targets, everything else
                   by name; packed layers leave ``ignore``; ``layer_types`` restored;
                   ``quantization_config.json`` kept in sync.
+``engine_config`` write the quantization into another config file too, for an engine that does not read config.json:
+                  ``{"file": "params.json", "key": "quantization", "modules": {regex: replacement}}``. The targets
+                  are patterns made from the tensors written; ``modules`` gives the engine's module names where they
+                  differ from the tensor names. ``ignore`` adds patterns, ``remove`` drops top-level keys of the file.
 """
 
 from __future__ import annotations
@@ -305,6 +317,75 @@ def _quantize_linear(weight: torch.Tensor, bits: int, group_size: int, sym: bool
     return {n: p.detach().clone() for n, p in list(lin.named_parameters()) + list(lin.named_buffers())}
 
 
+def _quantize_full_range(weight: torch.Tensor, bits: int, group_size: int) -> dict:
+    """Symmetric group RTN with AutoRound's signed scale: the larger side of a group maps to -2^(bits-1)."""
+    from compressed_tensors.compressors.pack_quantized import pack_to_int32  # pylint: disable=E0401
+
+    rows, cols = weight.shape
+    if group_size <= 0:
+        group_size = cols
+    if cols % group_size:
+        raise ValueError(f"in_features {cols} is not divisible by group_size {group_size}")
+    half = 2 ** (bits - 1)
+    x = weight.to(torch.float32).reshape(rows, cols // group_size, group_size)
+    low, high = -x.amin(-1).clamp(max=0), x.amax(-1).clamp(min=0)
+    scale = torch.where(high < low, low, -high) / half
+    scale = torch.where(scale < 0, scale.clamp(-1e4, -1e-4), scale.clamp(1e-4, 1e4)).to(torch.float16)
+    q = torch.round(x / scale.float().unsqueeze(-1)).clamp(-half, half - 1).to(torch.int8).reshape(rows, cols)
+    return {
+        "weight_packed": pack_to_int32(q, bits).cpu().contiguous(),
+        "weight_scale": scale.cpu().contiguous(),
+        "weight_shape": torch.tensor([rows, cols], dtype=torch.int64),
+    }
+
+
+# ---------------------------------------------------------------------------
+# weights of the original that are quantized already
+# ---------------------------------------------------------------------------
+
+
+def _read_mxfp4(source: _Source, stem: str, weight: torch.Tensor):
+    """Two E2M1 values per byte, one E8M0 scale (a byte too) for 32 values."""
+    name = f"{stem}.weight_scale"
+    if weight.dtype != torch.uint8 or name not in source.weight_map:
+        return None
+    scale = source.get([name])[name]
+    if scale.dtype != torch.uint8 or scale.shape[-1] * 16 != weight.shape[-1]:
+        return None
+    from auto_round.modeling.mistral_large5 import dequantize_mxfp4_e8m0
+
+    return dequantize_mxfp4_e8m0(weight, scale), {name}
+
+
+def _read_fp8(source: _Source, stem: str, weight: torch.Tensor):
+    """FP8 with a scale per tensor, channel or block."""
+    names = [n for n in (f"{stem}.weight_scale_inv", f"{stem}.weight_scale") if n in source.weight_map]
+    if weight.dtype != torch.float8_e4m3fn or not names:
+        return None
+    from auto_round.utils.missing_tensors import _dequant_fp8_linear_weight
+
+    scale, block = source.get(names[:1])[names[0]], None
+    if scale.dim() >= 2 and scale.shape != weight.shape:
+        block = [weight.shape[-2] // scale.shape[-2], weight.shape[-1] // scale.shape[-1]]
+        block = block if max(block) > 1 else None
+    return _dequant_fp8_linear_weight(weight, scale, block).to(torch.bfloat16), set(names)
+
+
+# (source, module name, stored weight) -> (float weight, the other tensors it used), or None when it is another format
+_SOURCE_FORMATS = (_read_mxfp4, _read_fp8)
+
+
+def _read_weight(source: _Source, stem: str) -> tuple[torch.Tensor, set]:
+    weight = source.get([f"{stem}.weight"])[f"{stem}.weight"]
+    if weight.dtype in (torch.bfloat16, torch.float16, torch.float32):
+        return weight, set()
+    for read in _SOURCE_FORMATS:
+        got = read(source, stem, weight)
+        if got is not None:
+            return got
+    raise ValueError(f"ct_finalize splice: cannot read {stem}.weight ({weight.dtype}); add a reader to _SOURCE_FORMATS")
+
+
 # ---------------------------------------------------------------------------
 # steps
 # ---------------------------------------------------------------------------
@@ -389,11 +470,87 @@ def _mtp(ckpt: _Checkpoint, source: _Source, spec: dict) -> None:
     ckpt.drop_unreferenced_shards()
 
 
-def _splice(ckpt: _Checkpoint, source: _Source, spec, link_from: str | None = None) -> None:
-    """*spec*: list of name prefixes, or {tag: [prefixes]} to name the shards model-extra-<tag>-*."""
+def _remove_tensors(ckpt: _Checkpoint, names: set) -> None:
+    """Take *names* out of the shards too: a loader reads every tensor of a shard it opens."""
+    for shard in sorted({ckpt.weight_map[name] for name in names}):
+        path = os.path.join(ckpt.dir, shard)
+        rest = _load_shard(path, skip=names)
+        if rest:
+            _save_shard(rest, path)
+        else:
+            os.remove(path)
+    for name in names:
+        del ckpt.weight_map[name]
+
+
+def _splice_part(ckpt: _Checkpoint, source: _Source, tag: str, part: dict, device, link_from: str | None) -> None:
+    """Copy one part of the original, leave out ``drop`` and quantize the modules that ``quantize`` names."""
+    unknown = set(part) - {"prefixes", "drop", "quantize"}
+    if unknown or not part.get("prefixes"):
+        raise ValueError(f"ct_finalize splice {tag}: needs prefixes, unknown keys {sorted(unknown)}")
+    prefixes = tuple(part["prefixes"])
+    unused = [p for p in prefixes if not any(n.startswith(p) for n in source.weight_map)]
+    if unused:
+        raise ValueError(f"ct_finalize splice {tag}: the original has no tensor {unused}")
+    names = {n for n in source.weight_map if n.startswith(prefixes)}
+    leave = {n for n in names if any(re.search(p, n) for p in part.get("drop") or [])}
+
+    rules = [(re.compile(p), rule) for p, rule in (part.get("quantize") or {}).items()]
+    for pattern, rule in rules:
+        if "bits" not in rule or set(rule) - {"bits", "group_size", "sym", "full_range"}:
+            raise ValueError(f"ct_finalize splice {tag}: {pattern.pattern} needs bits; got {rule}")
+        if rule.get("full_range") and not rule.get("sym", True):
+            raise ValueError(f"ct_finalize splice {tag}: full_range is symmetric")
+    scheme = {}
+    for name in sorted(names - leave):
+        stem = name.removesuffix(".weight")
+        rule = next((r for p, r in rules if p.search(stem)), None) if stem != name else None
+        if rule is not None:
+            scheme[stem] = rule
+    idle = [p.pattern for p, r in rules if not any(r is got for got in scheme.values())]
+    if idle:
+        raise ValueError(f"ct_finalize splice {tag}: no weight is quantized by {idle}")
+
+    _remove_tensors(ckpt, {n for n in leave if n in ckpt.weight_map})
+    by_shard = collections.defaultdict(list)
+    for stem in scheme:
+        by_shard[source.weight_map[f"{stem}.weight"]].append(stem)
+    written, raw = {}, set()
+    for number, shard in enumerate(sorted(by_shard), 1):
+        filename = f"model-extra-{tag}-int-{number:05d}-of-{len(by_shard):05d}.safetensors"
+        out = {}
+        for stem in by_shard[shard]:
+            rule = scheme[stem]
+            bits, gs = int(rule["bits"]), int(rule.get("group_size", 128))
+            weight, used = _read_weight(source, stem)
+            leave |= {f"{stem}.weight", *used}
+            if f"{stem}.weight_packed" in ckpt.weight_map:
+                continue
+            raw |= {f"{stem}.weight", *used}
+            if rule.get("full_range"):
+                packed = _quantize_full_range(weight.to(device), bits, gs)
+            else:
+                packed = _quantize_linear(weight, bits, gs, bool(rule.get("sym", True)))
+            out.update({f"{stem}.{suffix}": q for suffix, q in packed.items()})
+        if out:
+            _save_shard(out, os.path.join(ckpt.dir, filename))
+            written.update(dict.fromkeys(out, filename))
+    # copies the export made itself would shadow the packed tensors (the names can be the same: weight_scale)
+    _remove_tensors(ckpt, {n for n in raw if n in ckpt.weight_map})
+    ckpt.weight_map.update(written)
+    kinds = collections.Counter(f"INT{r['bits']} g{r.get('group_size', 128)}" for r in scheme.values())
+    logger.info(f"ct_finalize splice {tag}: quantized {dict(kinds)}")
+    _splice_one(ckpt, source, list(prefixes), f"model-extra-{tag}", link_from, leave)
+
+
+def _splice(ckpt: _Checkpoint, source: _Source, spec, link_from: str | None = None, device="cpu") -> None:
+    """*spec*: list of name prefixes, or {tag: [prefixes] or a part} to name the shards model-extra-<tag>-*."""
     if isinstance(spec, dict):
-        for tag, prefixes in spec.items():
-            _splice_one(ckpt, source, list(prefixes), f"model-extra-{tag}", link_from)
+        for tag, part in spec.items():
+            if isinstance(part, dict):
+                _splice_part(ckpt, source, tag, part, device, link_from)
+            else:
+                _splice_one(ckpt, source, list(part), f"model-extra-{tag}", link_from)
     else:
         _splice_one(ckpt, source, list(spec), "model-extra", link_from)
 
@@ -416,9 +573,16 @@ def _same_shard(path: str, source: _Source, names: list[str]) -> bool:
 
 
 def _splice_one(
-    ckpt: _Checkpoint, source: _Source, prefixes: list[str], stem: str, link_from: str | None = None
+    ckpt: _Checkpoint,
+    source: _Source,
+    prefixes: list[str],
+    stem: str,
+    link_from: str | None = None,
+    leave: set = frozenset(),
 ) -> None:
-    wanted = sorted(n for n in source.weight_map if n.startswith(tuple(prefixes)) and n not in ckpt.weight_map)
+    wanted = sorted(
+        n for n in source.weight_map if n.startswith(tuple(prefixes)) and n not in ckpt.weight_map and n not in leave
+    )
     if not wanted:
         logger.info(f"ct_finalize splice {stem}: nothing missing")
         return
@@ -508,6 +672,33 @@ def _rename(ckpt: _Checkpoint, spec: dict) -> None:
             quant["ignore"] = [new_module(x) for x in quant["ignore"]]
         _write_json(path, config)
     logger.info(f"ct_finalize: renamed {renamed} tensors")
+
+
+def _check_source(ckpt: _Checkpoint, source: _Source, spec, splice) -> None:
+    """Every tensor of the original is in the export (as it is, or packed) or declared."""
+    spec = {} if spec is True else spec
+    unknown = set(spec) - {"exported", "dropped"}
+    if unknown:
+        raise ValueError(f"ct_finalize check_source: unknown keys {sorted(unknown)}")
+    declared = [*(spec.get("exported") or []), *(spec.get("dropped") or [])]
+    if isinstance(splice, dict):
+        declared += [x for part in splice.values() if isinstance(part, dict) for x in part.get("drop") or []]
+    packed = {n.removesuffix(".weight_packed") for n in ckpt.weight_map if n.endswith(".weight_packed")}
+    lost = sorted(
+        n
+        for n in source.weight_map
+        if n not in ckpt.weight_map
+        and n.rpartition(".")[0] not in packed
+        and not any(re.search(p, n) for p in declared)
+    )
+    if lost:
+        kinds = collections.Counter(re.sub(r"(?<=\.)\d+(?=\.)", "*", n) for n in lost)
+        shown = ", ".join(f"{k} (x{v})" for k, v in sorted(kinds.items())[:20])
+        more = f" and {len(kinds) - 20} more names" if len(kinds) > 20 else ""
+        raise ValueError(
+            f"ct_finalize check_source: {len(lost)} tensors of the original are not in the export: {shown}{more}. "
+            "Add them to splice, or declare them in check_source."
+        )
 
 
 def _copy_dirs(model_dir: str, source_dir: str, names) -> None:
@@ -684,6 +875,87 @@ def _rebuild_config(ckpt: _Checkpoint, source_dir: str | None) -> None:
         )
 
 
+def _module_patterns(schemes: dict) -> dict:
+    """Patterns for ``{module name: scheme}`` (None: not quantized): ``{scheme: ["re:..."]}``.
+
+    Names that differ in their numbers share a pattern. Where their schemes differ, the first number (the layer) is
+    listed. An engine can put the model inside a wrapper, so any parent is accepted in front."""
+    number = re.compile(r"(?<=\.)\d+(?=\.|$)")
+    kinds = collections.defaultdict(dict)
+    for name, scheme in schemes.items():
+        first = number.search(name)
+        layer = int(first[0]) if first else None
+        if kinds[number.sub("#", name)].setdefault(layer, scheme) != scheme:
+            raise ValueError(f"ct_finalize engine_config: {name} and its siblings in layer {layer} differ in scheme")
+    patterns = collections.defaultdict(list)
+    for kind, layers in sorted(kinds.items()):
+        head, *rest = kind.split("#")
+        tail = "".join(r"\d+" + re.escape(x) for x in rest[1:])
+        by_scheme = collections.defaultdict(list)
+        for layer, scheme in layers.items():
+            by_scheme[scheme].append(layer)
+        for scheme, members in by_scheme.items():
+            text = re.escape(head)
+            if rest:
+                text += r"\d+" if len(by_scheme) == 1 else "(?:" + "|".join(map(str, sorted(members))) + ")"
+                text += re.escape(rest[0]) + tail
+            patterns[scheme].append(rf"re:(?:.*\.)?{text}$")
+    # `(?:.*\.)?` can reach into another module's name: each kind must still resolve to its own scheme
+    compiled = [(re.compile(x[3:]), scheme) for scheme, group in patterns.items() for x in group]
+    seen = set()
+    for name, scheme in schemes.items():
+        first = number.search(name)
+        key = (number.sub("#", name), first[0] if first else None)
+        if key in seen:
+            continue
+        seen.add(key)
+        if {got for pattern, got in compiled if pattern.match(name)} != {scheme}:
+            raise ValueError(f"ct_finalize engine_config: {name} matches the patterns of more than one scheme")
+    return dict(patterns)
+
+
+def _engine_config(ckpt: _Checkpoint, spec: dict) -> None:
+    """Write the quantization into the engine's own config file, with patterns over its module names."""
+    unknown = set(spec) - {"file", "key", "modules", "ignore", "remove"}
+    if unknown or not spec.get("file") or not spec.get("key"):
+        raise ValueError(f"ct_finalize engine_config: needs file and key, unknown keys {sorted(unknown)}")
+    path = os.path.join(ckpt.dir, spec["file"])
+    if not os.path.isfile(path):
+        raise ValueError(f"ct_finalize engine_config: no {spec['file']} in the checkpoint (copy_files can bring it)")
+
+    schemes = dict(_observe_schemes(ckpt))
+    for name, entry in ckpt.headers().items():
+        if name.endswith(".weight") and len(entry["shape"]) == 2:
+            schemes[name.removesuffix(".weight")] = None
+    rules = [(re.compile(pattern), repl) for pattern, repl in (spec.get("modules") or {}).items()]
+    idle = [p.pattern for p, _ in rules if not any(p.search(name) for name in schemes)]
+    if idle:
+        raise ValueError(f"ct_finalize engine_config: no module matches {idle}")
+    named = {}
+    for name, scheme in schemes.items():
+        for pattern, repl in rules:
+            name = pattern.sub(repl, name)
+        if name in named:
+            raise ValueError(f"ct_finalize engine_config: two modules would get the name {name}")
+        named[name] = scheme
+    patterns = _module_patterns(named)
+
+    quant = copy.deepcopy(_load_json(os.path.join(ckpt.dir, "config.json"))["quantization_config"])
+    groups = {name: group for name, group in quant["config_groups"].items() if _scheme_key(group) in patterns}
+    if {_scheme_key(group) for group in groups.values()} != patterns.keys() - {None}:
+        raise ValueError("ct_finalize engine_config: config.json does not describe the packed tensors (config_groups)")
+    for group in groups.values():
+        group["targets"] = patterns[_scheme_key(group)]
+    quant["config_groups"] = groups
+    quant["ignore"] = [*patterns.get(None, []), *(spec.get("ignore") or [])]
+    config = _load_json(path)
+    for key in spec.get("remove") or []:
+        config.pop(key, None)
+    config[spec["key"]] = quant
+    _write_json(path, config)
+    logger.info(f"ct_finalize: wrote the quantization to {spec['file']}")
+
+
 # ---------------------------------------------------------------------------
 # entry points
 # ---------------------------------------------------------------------------
@@ -698,11 +970,13 @@ def finalize_checkpoint(model_dir: str, source_dir: str | None = None, device=No
         "splice",
         "splice_link_from",
         "rename",
+        "check_source",
         "copy_files",
         "copy_dirs",
         "remove_stray",
         "restore_config",
         "config_groups",
+        "engine_config",
         "source",
     }
     if unknown:
@@ -713,6 +987,7 @@ def finalize_checkpoint(model_dir: str, source_dir: str | None = None, device=No
     needs_source = (
         cfg.get("mtp")
         or cfg.get("splice")
+        or cfg.get("check_source")
         or cfg.get("copy_files")
         or cfg.get("copy_dirs")
         or cfg.get("remove_stray")
@@ -720,7 +995,7 @@ def finalize_checkpoint(model_dir: str, source_dir: str | None = None, device=No
     )
     if needs_source and not (source_dir and os.path.isdir(source_dir)):
         raise ValueError(f"ct_finalize: the original checkpoint is needed but not found: {source_dir!r}")
-    source = _Source(source_dir) if (cfg.get("mtp") or cfg.get("splice")) else None
+    source = _Source(source_dir) if any(cfg.get(k) for k in ("mtp", "splice", "check_source")) else None
     ckpt = _Checkpoint(model_dir)
 
     if cfg.get("prune_empty"):
@@ -730,7 +1005,9 @@ def finalize_checkpoint(model_dir: str, source_dir: str | None = None, device=No
     if cfg.get("mtp"):
         _mtp(ckpt, source, cfg["mtp"])
     if cfg.get("splice"):
-        _splice(ckpt, source, cfg["splice"], cfg.get("splice_link_from"))
+        _splice(ckpt, source, cfg["splice"], cfg.get("splice_link_from"), device)
+    if cfg.get("check_source"):  # before rename: by the names of the original
+        _check_source(ckpt, source, cfg["check_source"], cfg.get("splice"))
     if cfg.get("rename"):
         _rename(ckpt, cfg["rename"])
     ckpt.save_index()
@@ -745,6 +1022,8 @@ def finalize_checkpoint(model_dir: str, source_dir: str | None = None, device=No
         _rebuild_config(ckpt, source_dir)
     if cfg.get("restore_config"):
         _restore_config(model_dir, source_dir)
+    if cfg.get("engine_config"):
+        _engine_config(ckpt, cfg["engine_config"])
     logger.info(f"ct_finalize: done ({model_dir})")
 
 
