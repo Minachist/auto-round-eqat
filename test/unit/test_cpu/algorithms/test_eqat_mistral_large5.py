@@ -18,7 +18,7 @@ import json
 import os
 import re
 from pathlib import Path
-from test.mistral5_helpers import TOPK, tiny_config, write_export, write_source
+from test.mistral5_helpers import TOPK, tiny_config, write_export, write_rows, write_source
 
 import pytest
 import torch
@@ -280,3 +280,39 @@ def test_both_spellings_in_one_checkpoint_are_refused(tmp_path):
     save_file({f"{stem}.up_proj.weight": torch.ones(1)}, os.path.join(tmp_path, "b.safetensors"))
     with pytest.raises(ValueError, match="both"):
         ML5Weights(str(tmp_path))
+
+
+def test_stage_2_layers_keep_the_router_biases_in_fp32(tmp_path):
+    """The layers of the teacher and of the student: fp32 biases, bit for bit, and everything else in bf16."""
+    from auto_round.algorithms.quantization.e2e_qp import mistral_large5 as Q
+
+    cfg = tiny_config()
+    write_source(tmp_path / "src", cfg)
+    reader = Q.ML5Weights(str(tmp_path / "src"), cfg)
+    seen = 0
+    for i, ffn in enumerate(cfg.ffn_layer_types):
+        layer = Q.make_layer_skeleton(cfg, i)
+        wide = [n for n, p in layer.named_parameters() if p.dtype != torch.bfloat16]
+        assert wide == (["mlp.router_biases"] if ffn == "moe" else [])
+        layer.to_empty(device="cpu")
+        Q._load_fp_ml5(layer, f"model.layers.{i}.", reader, reader)
+        if ffn == "moe":
+            stored = reader.get_model_tensor(f"model.layers.{i}.mlp.router_biases", dtype=torch.float32)
+            assert not torch.equal(stored, stored.bfloat16().float())  # bf16 would show
+            assert torch.equal(layer.mlp.router_biases, stored)
+            seen += 1
+    assert seen == 2
+
+
+def test_reference_cache_of_the_rounded_router_biases_is_refused(tmp_path):
+    """A cache filled before the biases were kept in fp32 has no entry for them in meta.json."""
+    from auto_round.algorithms.quantization.e2e_qp import mistral_large5 as Q
+
+    cfg = tiny_config()
+    rows = Q.Rows(write_rows(tmp_path / "rows.npz", [5, 4]))
+    args = (str(tmp_path / "old"), rows, cfg.hidden_size, str(tmp_path / "src"))
+    Q.TeacherCache(*args, create=True, ngram=False)
+    with pytest.raises(ValueError, match="router_biases"):
+        Q._reference_cache(args[3], rows, args[0], cfg, create=False)
+    Q._reference_cache(args[3], rows, str(tmp_path / "new"), cfg, create=True)
+    assert not Q._reference_cache(args[3], rows, str(tmp_path / "new"), cfg, create=False).complete()

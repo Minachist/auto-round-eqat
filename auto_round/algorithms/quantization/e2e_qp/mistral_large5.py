@@ -187,16 +187,25 @@ def make_layer_skeleton(cfg: MistralLarge5Config, i: int) -> MistralLarge5Decode
     with torch.device("meta"):
         layer = MistralLarge5DecoderLayer(cfg, i)
     layer = layer.to(BF16)
+    if getattr(layer.mlp, "router_biases", None) is not None:
+        # fp32 in the checkpoint and in vLLM: bf16 moves the values enough to change close top-k choices
+        layer.mlp.router_biases.data = layer.mlp.router_biases.data.to(torch.float32)
     if getattr(layer.self_attn, "indexer", None) is not None:
         layer.self_attn.indexer._e2e_key = i
     return layer
 
 
 # ------------------------------------------------------------------ reference teacher
+def _reference_cache(model: str, rows: Rows, directory: str, cfg: MistralLarge5Config, create: bool) -> TeacherCache:
+    # caches without this entry were computed with the router biases rounded to bf16: they are refused
+    extra = {"router_biases": "fp32"}
+    return TeacherCache(directory, rows, cfg.hidden_size, model, create=create, ngram=False, extra=extra)
+
+
 def fill_reference_cache(model: str, rows: Rows, directory: str, chunk_gib: float = 0.0) -> None:
     """Stream the reference NemoChonk model layer-by-layer (dequantizing MXFP4 on GPU) to fill `TeacherCache`."""
     cfg = load_ml5_config(model)
-    cache = TeacherCache(directory, rows, cfg.hidden_size, model, create=True, ngram=False)
+    cache = _reference_cache(model, rows, directory, cfg, create=True)
     if cache.complete():
         log("reference cache is complete already:", directory)
         return
@@ -318,12 +327,9 @@ def fill_reference_cache(model: str, rows: Rows, directory: str, chunk_gib: floa
 def open_reference_cache(model: str, rows: Rows, directory: str, chunk_gib: float = 0.0) -> TeacherCache:
     cfg = load_ml5_config(model)
     meta = os.path.join(directory, "meta.json")
-    if (
-        not os.path.exists(meta)
-        or not TeacherCache(directory, rows, cfg.hidden_size, model, False, ngram=False).complete()
-    ):
+    if not os.path.exists(meta) or not _reference_cache(model, rows, directory, cfg, create=False).complete():
         fill_reference_cache(model, rows, directory, chunk_gib)
-    cache = TeacherCache(directory, rows, cfg.hidden_size, model, create=False, ngram=False)
+    cache = _reference_cache(model, rows, directory, cfg, create=False)
     if not cache.complete():
         raise ValueError(f"reference cache {directory} is incomplete")
     return cache

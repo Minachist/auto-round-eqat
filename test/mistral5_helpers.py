@@ -112,6 +112,8 @@ def write_source(directory, config, seed=0):
             out[wk] = (torch.randn(p.shape, generator=gen) * 0.1).bfloat16()
         elif "norm" in name and name.endswith("weight"):
             out[wk] = (1 + 0.1 * torch.randn(p.shape, generator=gen)).bfloat16()
+        elif name.endswith("router_biases"):
+            out[wk] = 0.1 * torch.randn(p.shape, generator=gen)  # fp32, as published
         else:
             out[wk] = (0.1 * torch.randn(p.shape, generator=gen)).bfloat16()
     out.update(_other_parts(config, gen))
@@ -147,7 +149,7 @@ def write_export(directory, source, config, seed=1):
     }
     out, targets = {}, {3: [], 8: []}
     for name, _ in model.named_parameters():
-        value = reader.get_model_tensor(name)
+        value = reader.get_model_tensor(name, dtype=torch.float32 if name.endswith("router_biases") else torch.bfloat16)
         module = name.removesuffix(".weight")
         if module in linears:
             bits, gs = (3, 64) if ".mlp.experts." in name else (8, 128)
@@ -180,12 +182,14 @@ def write_export(directory, source, config, seed=1):
     (directory / "config.json").write_text(json.dumps(cfg))
 
 
-def write_rows(path, lengths, prompt=2, heldout=0, vocab=266, seed=2):
+def write_rows(path, lengths, prompt=2, heldout=0, vocab=266, seed=2, distinct=None):
+    """``distinct``: the rows repeat after this many."""
     rng = np.random.default_rng(seed)
     n = len(lengths)
+    ids = rng.integers(10, vocab, size=(n, max(lengths)), dtype=np.int32)
     np.savez(
         path,
-        input_ids=rng.integers(10, vocab, size=(n, max(lengths)), dtype=np.int32),
+        input_ids=ids[np.arange(n) % (distinct or n)],
         lengths=np.array(lengths, np.int32),
         prompt_lens=np.full(n, prompt, np.int32),
         heldout=np.arange(n) >= n - heldout,

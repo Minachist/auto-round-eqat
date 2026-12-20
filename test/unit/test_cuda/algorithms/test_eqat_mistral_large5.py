@@ -71,13 +71,15 @@ def _dense_model(checkpoint, config):
     model = MistralLarge5ForCausalLM(config).bfloat16().eval()
     with torch.no_grad():
         for name, p in model.named_parameters():
+            if name.endswith("router_biases"):
+                p.data = p.data.float()
             stem = name.removesuffix(".weight")
             if reader.has_raw(stem + ".weight_packed"):
                 packed, scale = reader.get_raw(stem + ".weight_packed"), reader.get_raw(stem + ".weight_scale").float()
                 codes = unpack_from_int32(packed, packed.shape[1] * 32 // p.shape[1], p.shape).float()
                 p.copy_(codes * scale.repeat_interleave(p.shape[1] // scale.shape[1], dim=1))
             else:
-                p.copy_(reader.get_model_tensor(name))
+                p.copy_(reader.get_model_tensor(name, dtype=p.dtype))
     return model.cuda()
 
 
@@ -154,23 +156,24 @@ def test_refine_lowers_the_kl_and_keeps_the_names(checkpoints, tmp_path):
     from auto_round.algorithms.quantization.e2e_qp.refine import refine_and_save
 
     d = checkpoints
-    rows = write_rows(tmp_path / "s2.npz", [30] * 12 + [20] * 4, heldout=4)
+    # the held-out rows are the training rows: on random tokens, the KL of other rows goes up or down by chance
+    rows = write_rows(tmp_path / "s2.npz", [30, 30, 20, 20] * 2, heldout=4, distinct=4)
     results = {}
     for name in ("old", "new"):
         cfg = E2EQPConfig(
             teacher_model=str(d / "src"),
             dataset=rows,
-            nsamples=16,
+            nsamples=8,
             teacher_cache=str(tmp_path / "cache"),
             val_from_rows=True,
             accum=4,
-            epochs=4,
+            epochs=12,
             val_every=100,
             lr_bits="3:2e-3,8:5e-4",  # large enough to show in bf16 scales,
         )
         results[name] = refine_and_save(str(d / name), cfg, str(tmp_path / name))
     (_, before), *_, (_, after) = results["new"]["held_out_kl"]
-    assert after < before
+    assert after < 0.9 * before
     assert results["old"]["held_out_kl"] == results["new"]["held_out_kl"]
     with (
         safe_open(str(d / "new" / "model.safetensors"), "pt") as parent,

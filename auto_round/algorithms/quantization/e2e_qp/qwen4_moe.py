@@ -154,9 +154,11 @@ class TeacherCache:
     """The reference's final states (bf16 [positions, hidden], the rows packed by real length) in one file, and with
     ``ngram`` the PLE n-gram rows of each position (same shape). ``create`` makes the files (rank 0) and maps them for
     writing; otherwise they are mapped read-only. A directory made for other rows, another model or another width is
-    refused, and so are files of the wrong size."""
+    refused, and so are files of the wrong size. ``extra``: more entries of meta.json that must match."""
 
-    def __init__(self, directory: str, rows: Rows, hidden: int, model: str, create: bool, ngram=True):
+    def __init__(
+        self, directory: str, rows: Rows, hidden: int, model: str, create: bool, ngram=True, extra: dict | None = None
+    ):
         self.offsets = np.concatenate([[0], np.cumsum(rows.lengths)]).astype(np.int64)
         self.lengths = rows.lengths
         tokens = int(self.offsets[-1])
@@ -175,6 +177,7 @@ class TeacherCache:
             "tokens": tokens,
             "hidden": hidden,
             "model": os.path.abspath(model),
+            **(extra or {}),
         }
         if create and RANK == 0:
             os.makedirs(directory, exist_ok=True)
