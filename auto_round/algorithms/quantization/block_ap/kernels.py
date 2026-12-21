@@ -118,6 +118,26 @@ if HAS_TRITON:
             tl.store(OUT + offs, wq.to(OUT.dtype.element_ty), mask=m)
 
     @triton.jit
+    def _clamped_relu2_kernel(X, Y, N, SCALE, BLOCK: tl.constexpr):
+        i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        x = tl.load(X + i, mask=i < N, other=0.0).to(tl.float32)
+        c = (libdevice.tanh(libdevice.div_rn(x, SCALE)) * SCALE).to(X.dtype.element_ty).to(tl.float32)
+        c = tl.maximum(c, 0.0)
+        tl.store(Y + i, (c * c).to(Y.dtype.element_ty), mask=i < N)
+
+    @triton.jit
+    def _clamped_relu2_bwd_kernel(X, GY, GX, N, SCALE, BLOCK: tl.constexpr):
+        # each step rounded to the dtype of x where autograd's graph rounds it
+        i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        x = tl.load(X + i, mask=i < N, other=0.0).to(tl.float32)
+        g = tl.load(GY + i, mask=i < N, other=0.0).to(tl.float32)
+        t = libdevice.tanh(libdevice.div_rn(x, SCALE))
+        c = tl.maximum((t * SCALE).to(X.dtype.element_ty).to(tl.float32), 0.0)
+        g = (g * (2.0 * c)).to(X.dtype.element_ty).to(tl.float32)
+        g = libdevice.div_rn((g * SCALE) * (1.0 - t * t), SCALE)
+        tl.store(GX + i, g.to(GX.dtype.element_ty), mask=i < N)
+
+    @triton.jit
     def _qdq_bwd_kernel(
         GW,
         W,
@@ -127,6 +147,7 @@ if HAS_TRITON:
         GP,
         DS,
         DZ,
+        SQ,
         O,
         I,
         G,
@@ -135,6 +156,7 @@ if HAS_TRITON:
         QMAX,
         REL: tl.constexpr,
         ASYM: tl.constexpr,
+        NORM: tl.constexpr,
         BLOCK_O: tl.constexpr,
         BLOCK_K: tl.constexpr,
     ):
@@ -150,6 +172,7 @@ if HAS_TRITON:
             s0 = tl.load(S0 + gofs, mask=rmask, other=1.0)
         ds = tl.zeros([BLOCK_O], dtype=tl.float32)
         dz = tl.zeros([BLOCK_O], dtype=tl.float32)
+        sq = tl.zeros([BLOCK_O], dtype=tl.float32)
         row_base = rows.to(tl.int64)[:, None] * I + pid_g * GS
         for k0 in range(0, GS, BLOCK_K):
             kk = k0 + tl.arange(0, BLOCK_K)
@@ -177,7 +200,11 @@ if HAS_TRITON:
             if REL:
                 gp = gp * s0[:, None]
             tl.store(GP + offs, gp, mask=m)
+            if NORM:
+                sq += tl.sum(gp * gp, axis=1)
         tl.store(DS + gofs, ds, mask=rmask)
+        if NORM:
+            tl.store(SQ + gofs, sq, mask=rmask)
         if ASYM:
             tl.store(DZ + gofs, -dz * s, mask=rmask)
 
@@ -222,9 +249,10 @@ def qdq_forward(w, scale, zero, s0, bits, sym, group_size, out=None, out_dtype=t
     return out
 
 
-def qdq_backward(grad, w, scale, zero, s0, bits, sym, group_size, grad_out=None):
+def qdq_backward(grad, w, scale, zero, s0, bits, sym, group_size, grad_out=None, sq_out=None):
     """``(dL/dw or dL/du, dL/dscale, dL/dzero or None)`` for the upstream gradient ``grad``
-    ([O, I], fp32 or bf16). ``grad_out`` may be ``grad`` itself (fp32): it is overwritten."""
+    ([O, I], fp32 or bf16). ``grad_out`` may be ``grad`` itself (fp32): it is overwritten.
+    ``sq_out`` (fp32 [O, I // group_size]) receives the squared norm of the weight gradient per group."""
     O, I = w.shape
     G = I // group_size
     if not fused_available(w.device):
@@ -245,6 +273,7 @@ def qdq_backward(grad, w, scale, zero, s0, bits, sym, group_size, grad_out=None)
         grad_out,
         ds,
         dz if dz is not None else ds,
+        sq_out if sq_out is not None else ds,
         O,
         I,
         G,
@@ -253,11 +282,43 @@ def qdq_backward(grad, w, scale, zero, s0, bits, sym, group_size, grad_out=None)
         qmax,
         REL=s0 is not None,
         ASYM=zero is not None,
+        NORM=sq_out is not None,
         BLOCK_O=block_o,
         BLOCK_K=block_k,
         num_warps=warps,
     )
     return grad_out, ds, dz
+
+
+class _ClampedReLU2(torch.autograd.Function):
+    """``relu((s * tanh(x / s)).to(x.dtype)).square()`` in one pass each way."""
+
+    @staticmethod
+    def forward(ctx, x, scale):
+        ctx.scale = float(scale)
+        x = x.contiguous()
+        ctx.save_for_backward(x)
+        y = torch.empty_like(x)
+        n = x.numel()
+        _clamped_relu2_kernel[(triton.cdiv(n, 4096),)](x, y, n, ctx.scale, BLOCK=4096, num_warps=4)
+        return y
+
+    @staticmethod
+    def backward(ctx, gy):
+        (x,) = ctx.saved_tensors
+        gx = torch.empty_like(x)
+        n = x.numel()
+        _clamped_relu2_bwd_kernel[(triton.cdiv(n, 4096),)](
+            x, gy.contiguous(), gx, n, ctx.scale, BLOCK=4096, num_warps=4
+        )
+        return gx, None
+
+
+def clamped_relu2(x: torch.Tensor, scale: float) -> torch.Tensor | None:
+    """The fused activation of Mistral 5's MLPs, or ``None`` where it does not apply (no CUDA, not bf16)."""
+    if not (HAS_TRITON and x.is_cuda and x.dtype == torch.bfloat16 and x.numel()):
+        return None
+    return _ClampedReLU2.apply(x, scale)
 
 
 # ---------------------------------------------------------------------- torch reference

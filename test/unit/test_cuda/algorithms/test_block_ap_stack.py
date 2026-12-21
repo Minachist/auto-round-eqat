@@ -231,3 +231,71 @@ def test_packs():
     assert ep.consecutive_packs(by_rank, 8192) == [[0], [1, 2, 3]]
     for pack in ep.consecutive_packs(by_rank, 8192):
         assert all(sum(r[j] for j in pack) <= 8192 for r in by_rank)
+
+
+def test_fused_activation_matches_the_graph():
+    from auto_round.algorithms.quantization.block_ap import kernels
+
+    torch.manual_seed(0)
+    x = (torch.randn(513, 4096, device=DEV) * 6).to(torch.bfloat16)
+    gy = torch.randn(513, 4096, device=DEV).to(torch.bfloat16)
+    a, b = x.clone().requires_grad_(True), x.clone().requires_grad_(True)
+    want = torch.relu((16.0 * torch.tanh(a.float() / 16.0)).to(a.dtype)).square()
+    got = kernels.clamped_relu2(b, 16.0)
+    want.backward(gy)
+    got.backward(gy)
+    assert torch.equal(got, want)
+    assert (a.grad != b.grad).float().mean() < 1e-3
+    torch.testing.assert_close(b.grad, a.grad, rtol=1e-2, atol=1e-6)
+
+
+def test_fused_mistral_norm_matches_eager():
+    from auto_round.algorithms.quantization.block_ap.norm_kernels import fuse_rmsnorms
+    from auto_round.modeling.mistral_large5 import MistralLarge5RMSNorm
+
+    torch.manual_seed(0)
+    norm = MistralLarge5RMSNorm(3072).to(DEV, torch.bfloat16)
+    nn.init.normal_(norm.weight, 1.0, 0.2)
+    x, gy = torch.randn(2, 1, 300, 3072, device=DEV).to(torch.bfloat16).unbind(0)
+    out = []
+    for fused in (False, True):
+        restore = fuse_rmsnorms(norm) if fused else None
+        assert restore is None or restore.count == 1
+        xi = x.clone().requires_grad_(True)
+        norm.weight.grad = None
+        y = norm(xi)
+        y.backward(gy)
+        out.append((y.detach(), xi.grad, norm.weight.grad))
+    assert (out[0][0] != out[1][0]).float().mean() < 1e-3
+    for a, b in zip(*out):
+        assert (a.float() - b.float()).norm() / a.float().norm() < 2e-3
+
+
+def test_gradient_norm_comes_with_the_backward():
+    (module, units), _ = _pair()
+    _micro(module, *_rows(), grouped=True)
+    for u in units:
+        u.backward_qdq()
+        w = u.weight_param()
+        if w.grad is not None:
+            torch.testing.assert_close(w.bap_grad_sq, w.grad.pow(2).sum(), rtol=1e-4, atol=0)
+
+
+@pytest.mark.parametrize("dim", [0, 1])
+def test_prefetcher_reads_pool_files(dim, tmp_path, monkeypatch):
+    from auto_round.algorithms.packed_pool import PackedArena
+    from auto_round.algorithms.quantization.block_ap.quantizer import _HostBatchPrefetcher
+
+    monkeypatch.setenv("AR_POOL_DIR", str(tmp_path))
+    lengths = [40, 90, 64, 33] if dim else [64] * 4
+    rows = [torch.randn(1, n, 1024, device=DEV).to(torch.bfloat16) for n in lengths]
+    arena = PackedArena(rows[0], 8, remaining_bytes=1 << 24)
+    pools = [[arena.take(r.shape).pack_(r * s) for r in rows] for s in (1, 2)]
+    plan = [[2, 0], [1], [3], [0, 1, 3], [2]]
+    fetch = _HostBatchPrefetcher(*pools, plan, DEV, None, dim=dim)
+    assert fetch.reader is not None
+    for k, idx in enumerate(plan):
+        for got, pool in zip(fetch.get(k), pools):
+            assert torch.equal(got, torch.cat([pool[i].to(DEV) for i in idx], dim=dim))
+    fetch.close()
+    assert not fetch.reads

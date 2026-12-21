@@ -275,6 +275,12 @@ class MistralLarge5Config(PretrainedConfig):
 
 def clamped_relu2(x: torch.Tensor, clamp_scale: float) -> torch.Tensor:
     """`relu((scale * tanh(x.float() / scale)).to(x.dtype)).square()`, matching Mistral vLLM."""
+    if x.is_cuda:
+        from auto_round.algorithms.quantization.block_ap import kernels
+
+        fused = kernels.clamped_relu2(x, clamp_scale)
+        if fused is not None:
+            return fused
     clamped = (clamp_scale * torch.tanh(x.float() / clamp_scale)).to(x.dtype)
     return torch.relu(clamped).square()
 

@@ -20,6 +20,7 @@ import os
 import random
 import time
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
 import torch
@@ -75,14 +76,55 @@ class _HostBatchPrefetcher:
     of ``k + 1`` run on the copy stream. ``dim=1`` joins the samples along the tokens (rows of any lengths).
     """
 
+    #: micro batches read ahead into page-locked memory (pools in files or pageable memory)
+    READ_AHEAD = 3
+
     def __init__(self, inputs, outputs, plan, device, loss_device, dim=0):
         self.dim = dim
+        # A copy from pageable memory (a pool file: maybe a read from the drive) blocks the caller. A thread
+        # collects those micro batches in page-locked memory, and the training thread only starts the transfers.
+        self.reads, self.reader = {}, None
+        if any(self._pageable(pool, i) for pool in (inputs, outputs) for i in {j for idx in plan[:8] for j in idx}):
+            self.reader = ThreadPoolExecutor(1, thread_name_prefix="bap-read")
         self.inputs, self.outputs, self.plan = inputs, outputs, plan
         self.device = torch.device(device)
         self.loss_device = torch.device(loss_device) if loss_device is not None else self.device
         self.stream = torch.cuda.Stream(self.device)
         self.pending = {}
         self._submit(0)
+
+    @staticmethod
+    def _pageable(pool, i) -> bool:
+        return pool[i].device.type == "cpu" and not pool[i].is_pinned()
+
+    def _read(self, idx):
+        """The micro batch joined in page-locked memory: ``(inputs, outputs)``."""
+        from auto_round.algorithms.packed_pool import PackedActivation
+
+        def join(parts):
+            shape = list(parts[0].shape)
+            shape[self.dim] = sum(p.shape[self.dim] for p in parts)
+            out = torch.empty(shape, dtype=parts[0].dtype, pin_memory=True)
+            for p, view in zip(parts, out.split([p.shape[self.dim] for p in parts], dim=self.dim)):
+                view.copy_(p)
+            return out
+
+        def joined(pool):
+            parts = [pool[i] for i in idx]
+            if any(self._pageable(pool, i) for i in idx) and all(p.device.type == "cpu" for p in parts):
+                if all(isinstance(p, PackedActivation) for p in parts):
+                    return PackedActivation(
+                        join([p.codes for p in parts]), join([p.scale for p in parts]), parts[0].dtype
+                    )
+                if not any(isinstance(p, PackedActivation) for p in parts):
+                    return join(parts)
+            return None
+
+        return joined(self.inputs), joined(self.outputs)
+
+    def close(self):
+        if self.reader is not None:
+            self.reader.shutdown(wait=True, cancel_futures=True)
 
     def _gather(self, pool, idx, device):
         first = pool[idx[0]]
@@ -98,9 +140,17 @@ class _HostBatchPrefetcher:
         if k >= len(self.plan) or k in self.pending:
             return
         idx = self.plan[k]
+        host = (None, None)
+        if self.reader is not None:
+            for j in range(k, min(len(self.plan), k + self.READ_AHEAD)):
+                if j not in self.reads and j not in self.pending:
+                    self.reads[j] = self.reader.submit(self._read, self.plan[j])
+            host = self.reads.pop(k).result()
         with torch.cuda.stream(self.stream):
-            x = self._gather(self.inputs, idx, self.device)
-            ref = self._gather(self.outputs, idx, self.loss_device)
+            pairs = ((self.inputs, host[0], self.device), (self.outputs, host[1], self.loss_device))
+            x, ref = (
+                self._gather(pool, idx, dev) if h is None else h.to(dev, non_blocking=True) for pool, h, dev in pairs
+            )
             event = torch.cuda.Event()
             event.record(self.stream)
         self.pending[k] = (x, ref, event)
@@ -182,6 +232,11 @@ class _GradReducer:
         wrapper._grad_ready_hook = None
 
     def finish(self):
+        self.issue()
+        self.wait()
+
+    def issue(self):
+        """Start the reductions of the weight gradients; the current stream does not wait for them."""
         main = torch.cuda.current_stream()
         for wrapper in self.order:
             if wrapper._accum_fresh:  # no micro batch of this rank reached it: contribute zeros
@@ -198,6 +253,9 @@ class _GradReducer:
                     buf = self.staging[id(wrapper)]
                     buf.copy_(wrapper._gbuf)
                 self.works.append(self.dist.all_reduce(buf, op=self.dist.ReduceOp.SUM, async_op=True))
+
+    def wait(self):
+        """Reduce the fp parameters' gradients and make the current stream wait for everything."""
         if self.fp_masters:
             grads = [m.grad if m.grad is not None else torch.zeros_like(m) for m in self.fp_masters]
             flat = torch.cat([g.reshape(-1) for g in grads])
@@ -308,8 +366,11 @@ def _ep_clip_grad_norm(dense, local_experts, max_norm, device):
     import torch.distributed as dist
 
     def sq(params):
-        gs = [p.grad.detach() for p in params if p.grad is not None]
-        return torch.stack(torch._foreach_norm(gs)).float().pow(2).sum() if gs else torch.zeros((), device=device)
+        params = [p for p in params if p.grad is not None]
+        known = [p.bap_grad_sq for p in params if getattr(p, "bap_grad_sq", None) is not None]
+        rest = [p.grad.detach() for p in params if getattr(p, "bap_grad_sq", None) is None]
+        parts = known + ([n.float().pow(2) for n in torch._foreach_norm(rest)] if rest else [])
+        return torch.stack(parts).sum() if parts else torch.zeros((), device=device)
 
     ep_sq = sq(local_experts).to(device)
     dist.all_reduce(ep_sq, op=dist.ReduceOp.SUM)
@@ -1137,13 +1198,19 @@ class BlockAPQuantizer(SignRoundQuantizer):
                     master.grad = None if param.grad is None else param.grad.detach().float()
                     param.grad = None
                 if reducer is not None:
-                    reducer.finish()  # every rank now holds the global gradient sums
+                    reducer.issue()
+                    for unit in stacks:  # this rank's experts take no part in the reduction: work while it runs
+                        unit.backward_qdq()
+                    reducer.wait()  # every rank now holds the global gradient sums
                     if os.environ.get("AR_BAP_DEBUG_SYNC"):
                         reducer.check_in_sync([w._gbuf for w in reducer.order], f"step {step} gradient buffers")
                         reducer.check_in_sync(dense_trainable, f"step {step} parameters before the update")
                 if cached:
-                    for wrapper in units:
+                    for wrapper in units if reducer is None else dense_wrappers:
                         wrapper.backward_qdq()
+                    if reducer is not None and not stacks:
+                        for wrapper in ep_wrappers:
+                            wrapper.backward_qdq()
                 if self.clip_grad > 0:
                     if ep_on:
                         _ep_clip_grad_norm(dense_trainable, ep_trainable, self.clip_grad, device)
@@ -1188,6 +1255,8 @@ class BlockAPQuantizer(SignRoundQuantizer):
                         best_state = snapshot(ema if ema is not None else trainable)
             drain(pending_losses)
             pending_losses = None
+            if prefetcher is not None:
+                prefetcher.close()
         if running:
             epoch_losses.append(sum(running) / len(running))
 

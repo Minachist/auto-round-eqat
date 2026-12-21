@@ -306,7 +306,10 @@ class WrapperLinearBlockAP(torch.nn.Module):
             return
         with torch.enable_grad():
             scale, zero_point = self._train_scale_zero()
-        gp, ds, dz = kernels.qdq_backward(self._gbuf, *self._kernel_args(scale, zero_point), grad_out=self._gbuf)
+        sq = torch.empty_like(self.s0)
+        gp, ds, dz = kernels.qdq_backward(
+            self._gbuf, *self._kernel_args(scale, zero_point), grad_out=self._gbuf, sq_out=sq
+        )
         outs = [(scale, ds)]
         if zero_point is not None:
             outs.append((zero_point, dz))
@@ -315,6 +318,7 @@ class WrapperLinearBlockAP(torch.nn.Module):
             torch.autograd.backward([o for o, _ in outs], [g for _, g in outs])
         w = self.weight_param()
         if w.requires_grad:
+            w.bap_grad_sq = sq.sum() if w.grad is None else None  # for the gradient norm, without another read
             w.grad = gp if w.grad is None else w.grad.add_(gp)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:

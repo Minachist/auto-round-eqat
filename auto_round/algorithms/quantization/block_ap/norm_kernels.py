@@ -366,6 +366,12 @@ def _norm_forward(self, x):
     return rms_norm(x, self.weight, self.eps, 1.0)
 
 
+def _plain_norm_forward(self, x):
+    if not _usable(x, self.weight) or self.weight.dtype != x.dtype:
+        return type(self).forward(self, x)
+    return rms_norm(x, self.weight, self.variance_epsilon, 0.0)
+
+
 def _gated_forward(self, hidden_states, gate):
     if not (_usable(hidden_states, self.weight) and gate.shape == hidden_states.shape and gate.is_cuda):
         return type(self).forward(self, hidden_states, gate)
@@ -375,12 +381,13 @@ def _gated_forward(self, hidden_states, gate):
 
 
 #: class name -> fused forward. The zero-centred RMSNorm (``(1 + w)``, weight in fp32 before the
-#: cast) and the gated one of the Qwen3.5 / Qwen3-Next family.
+#: cast) and the gated one of the Qwen3.5 / Qwen3-Next family; the plain one of Mistral 5.
 SUPPORTED = {
     "Qwen3_5RMSNorm": _norm_forward,
     "Qwen3_5TextRMSNorm": _norm_forward,
     "Qwen3_5MoeRMSNorm": _norm_forward,
     "Qwen3NextRMSNorm": _norm_forward,
+    "MistralLarge5RMSNorm": _plain_norm_forward,
     "Qwen3_5RMSNormGated": _gated_forward,
     "Qwen3_5MoeRMSNormGated": _gated_forward,
     "Qwen3NextRMSNormGated": _gated_forward,
