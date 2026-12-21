@@ -153,6 +153,15 @@ later runs. For each dataset the report gives the mean KL per token and per row,
 the NLL of both models. Use `--device_map` to put a large dense model on several GPUs. Qwen4-MoE and Mistral 5
 run under `torchrun` and need `--kld_cache`.
 
+## Speed and interrupted runs of stage 1
+
+* `--bap_micro_tokens N` joins the rows of a step along the tokens, up to N tokens per forward pass. The loss is
+  still the mean over the rows. It applies to MoE blocks under torchrun whose decoder layer supports it
+  (`supports_row_lengths`; at present Mistral 5).
+* `--bap_tuned_blocks DIR` takes over the finished blocks of an interrupted run of the same settings. `DIR` holds
+  the shards that run wrote. A block with all its tensors there is read back and not trained. Symmetric
+  quantization only.
+
 ## Memory
 
 AutoRound does not choose the memory placement. Set it with these options. A run that does not fit stops
@@ -161,15 +170,16 @@ with an out-of-memory error.
 * Stage 1: `--low_gpu_mem_usage` keeps the block inputs in host memory. `--pool_int8` stores the
   calibration pools as int8 with one bf16 scale per 32 values (about half the host memory; the values change
   by about 1%). `--pool_dir DIR` keeps the pools in files in `DIR` instead of host memory. This writes the
-  pools for every block, so use it only when host memory is too small. `AR_DISK_STREAM_MODEL=1` reads the
-  blocks from the checkpoint one at a time.
+  pools for every block, so use it only when host memory is too small. `--pool_ram_gb N` keeps the first
+  N GiB of the pools of each process in host memory and the rest in the files. `AR_DISK_STREAM_MODEL=1` reads
+  the blocks from the checkpoint one at a time.
 * Stage 2: `--teacher`, `--teacher_cache`, `--student_from_ct`, `--embed_on_host` and `--ckpt_layers`.
 
 ## Environment variables
 
 | Variable | Meaning |
 |---|---|
-| `AR_POOL_COMPRESS=int8`, `AR_POOL_DIR`, `AR_POOL_GROUP` | The same as `--pool_int8` and `--pool_dir`; `AR_POOL_GROUP` sets the values per scale of the int8 pools (8, 16, 32, 64 or 128). |
+| `AR_POOL_COMPRESS=int8`, `AR_POOL_DIR`, `AR_POOL_RAM_GB`, `AR_POOL_GROUP` | The same as `--pool_int8`, `--pool_dir` and `--pool_ram_gb`; `AR_POOL_GROUP` sets the values per scale of the int8 pools (8, 16, 32, 64 or 128). |
 | `AR_FAST_COLLECT=0` | Disable the pipelined collection of block outputs. |
 | `AR_COLLECT_BATCH` | Rows per forward pass of the collection (default: `--batch_size`). |
 | `AR_BAP_DDP_MICRO` | Block-AP's data parallel: the most rows of a rank's share of a step that go through one forward and backward pass (default: the whole share). |

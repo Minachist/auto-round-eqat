@@ -626,6 +626,8 @@ def tune(args):
         os.environ["AR_POOL_COMPRESS"] = "int8"
     if getattr(args, "pool_dir", None):
         os.environ["AR_POOL_DIR"] = args.pool_dir
+    if getattr(args, "pool_ram_gb", None):
+        os.environ["AR_POOL_RAM_GB"] = str(args.pool_ram_gb)
     from auto_round.calibration.token_rows import is_token_rows, load_token_rows
 
     if is_token_rows(args.dataset):

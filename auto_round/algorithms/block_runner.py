@@ -481,27 +481,45 @@ class BlockForwardRunner:
             if sum(map(len, joined)) != n:
                 raise RuntimeError(f"row packs of {sum(map(len, joined))} samples for a pool of {n}")
             chunks = joined
+        from auto_round.algorithms.packed_pool import PoolFileIO
+
+        io = PoolFileIO(inputs, chunks) if PoolFileIO.applies(inputs) else None
+        try:
+            return self._collect_chunks(block, inputs, input_others, eager, fwd_device, chunks, joined, io)
+        finally:
+            if io is not None:
+                io.close()
+
+    def _collect_chunks(self, block, inputs, input_others, eager, fwd_device, chunks, joined, io):
+        """:meth:`_collect_pipelined` over ``chunks``; ``io`` moves the pools that are in files."""
+        n = len(inputs)
         copy_stream = torch.cuda.Stream(fwd_device)
         d2h_stream = torch.cuda.Stream(fwd_device)
         main = torch.cuda.current_stream(fwd_device)
 
-        def stage(idx):
+        def stage(c):
+            idx = chunks[c]
+            rows = dict(zip(idx, io.read(c))) if io is not None else inputs
             with torch.cuda.stream(copy_stream):
-                first = inputs[idx[0]]
+                first = rows[idx[0]]
                 n0 = first.shape[self.batch_dim] if first.dim() > self.batch_dim else 1
                 if joined is not None:
-                    x = torch.cat([inputs[i].to(fwd_device, non_blocking=True) for i in idx], dim=1)
-                elif self.batch_dim != 0 or any(inputs[i].shape != first.shape for i in idx):
-                    parts = [inputs[i] for i in idx]
+                    x = torch.cat([rows[i].to(fwd_device, non_blocking=True) for i in idx], dim=1)
+                elif self.batch_dim != 0 or any(rows[i].shape != first.shape for i in idx):
+                    parts = [rows[i] for i in idx]
+                    if io is not None:
+                        parts = [p.to(fwd_device, non_blocking=True) for p in parts]
                     if len({p.device for p in parts}) > 1:  # int8 pools split over RAM and the GPU (AR_POOL_VRAM_GB)
                         parts = [p.to(fwd_device, non_blocking=True) for p in parts]
                     x = torch.cat(parts, dim=self.batch_dim).to(fwd_device, non_blocking=True)
                 else:
                     x = torch.empty((n0 * len(idx),) + tuple(first.shape[1:]), dtype=first.dtype, device=fwd_device)
                     for j, i in enumerate(idx):
-                        x[j * n0 : (j + 1) * n0].copy_(inputs[i], non_blocking=True)
+                        x[j * n0 : (j + 1) * n0].copy_(rows[i], non_blocking=True)
                 event = torch.cuda.Event()
                 event.record(copy_stream)
+            if io is not None:
+                io.release(c, event)
             return x, event
 
         # in place: the composer marked the input pool dead after this pass, so each output goes into
@@ -520,13 +538,13 @@ class BlockForwardRunner:
         compress = pool_compression() is not None
         self.last_output_dict = None
         outputs, arena = [], None
-        staged = stage(chunks[0])
+        staged = stage(0)
         for c, idx in enumerate(chunks):
             x, event = staged
             main.wait_event(event)
             x.record_stream(main)
             if c + 1 < len(chunks):
-                staged = stage(chunks[c + 1])
+                staged = stage(c + 1)
             lengths = [inputs[i].shape[1] for i in idx] if joined is not None else None
             batch_others = self._joined_others(inputs, input_others, torch.tensor(idx, dtype=torch.long), lengths)
             raw_output = self._forward_one_batch(block, x, batch_others, eager=eager)
@@ -538,6 +556,7 @@ class BlockForwardRunner:
             done.record(main)
             d2h_stream.wait_event(done)
             with torch.cuda.stream(d2h_stream):
+                to_files = []
                 for piece in self.split_outputs(output) if joined is None else output.split(lengths, dim=1):
                     src = inputs[len(outputs)]
                     if compress and piece.dtype == torch.float32 and src.dtype in (torch.bfloat16, torch.float16):
@@ -583,9 +602,14 @@ class BlockForwardRunner:
                                     for i in range(len(outputs), n)
                                 )
                         dst = arena.take(piece.shape)
-                    dst.copy_(piece, non_blocking=True)
+                    if io is not None and getattr(dst, "store", None):
+                        to_files.append((piece, dst))
+                    else:
+                        dst.copy_(piece, non_blocking=True)
                     piece.record_stream(d2h_stream)
                     outputs.append(dst)
+                if to_files:
+                    io.write([p for p, _ in to_files], [d for _, d in to_files], d2h_stream)
             del raw_output, output, x
         main.synchronize()
         d2h_stream.synchronize()

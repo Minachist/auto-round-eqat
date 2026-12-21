@@ -113,7 +113,9 @@ def test_pool_dir_puts_every_chunk_in_files(tmp_path, monkeypatch):
     for s in slots:
         s.copy_(x.cuda())
         assert torch.equal(s.dequantize(), want)
-    # the captured pool (pack_split) takes its chunk the same way
+    # the captured pool (pack_split) takes its chunks the same way
+    monkeypatch.setattr(P, "_SPLIT_ARENA", None)
+    monkeypatch.setattr(P, "SPLIT_CHUNK_BYTES", 2 * probe.slot_bytes)
     monkeypatch.setenv("AR_POOL_COMPRESS", "int8")
     batch = torch.cat([x, _hidden(seed=6)]).cuda()
     files = placement.file_bytes
@@ -161,3 +163,71 @@ def test_arena_rows_of_different_lengths(monkeypatch):
             assert got.shape == p.shape
             tol = 0.02 if isinstance(o, P.PackedActivation) else 0
             assert (got.float() - p.float()).abs().max() <= tol * p.float().abs().max() + 1e-6
+
+
+class _RowBlock(torch.nn.Module):
+    supports_row_lengths = True
+
+    def __init__(self, h):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.randn(h, generator=torch.Generator().manual_seed(3)).to(torch.bfloat16))
+
+    def forward(self, hidden_states, row_lengths=None, **kwargs):
+        return hidden_states * self.weight
+
+
+@pytest.mark.parametrize("join", [False, True])
+@pytest.mark.parametrize("in_place", [False, True])
+def test_collection_through_pool_files_matches_ram(tmp_path, monkeypatch, join, in_place):
+    from auto_round.algorithms.block_runner import BlockForwardRunner
+
+    monkeypatch.setenv("AR_POOL_COMPRESS", "int8")
+    lengths = [64, 200, 31, 512, 90, 77, 300, 128, 64, 45, 511, 33] * 3
+    rows = [_hidden(t=n, h=2560, seed=k).cuda() for k, n in enumerate(lengths)]
+    block = _RowBlock(2560).cuda()
+    out = []
+    for directory, ram in ((None, 0), (tmp_path, 0), (tmp_path, 0.02)):
+        monkeypatch.setenv("AR_POOL_RAM_GB", str(ram))
+        monkeypatch.setenv("AR_POOL_DIR", str(directory)) if directory else monkeypatch.delenv("AR_POOL_DIR", raising=False)
+        arena = P.PackedArena(rows[0], len(rows), remaining_bytes=1 << 28)
+        arena.CHUNK_BYTES = 1 << 23
+        pool = [arena.take(r.shape).pack_(r) for r in rows]
+        in_files = {bool(slot.store) for slot in pool}
+        assert in_files == ({False} if not directory else {True, False} if ram else {True})
+        runner = BlockForwardRunner(batch_size=1, device="cuda", cache_device="cpu", enable_torch_compile=False)
+        runner.row_packs = [list(range(i, i + 3)) for i in range(0, len(rows), 3)] if join else None
+        for _ in range(3):  # each pass reads what the one before wrote
+            runner.in_place_next = in_place
+            result = runner.forward(block, pool, {})
+            assert (result[5] is pool[5]) == in_place
+            pool = result
+        out.append(pool)
+    for want, *others in zip(*out):
+        for got in others:
+            assert torch.equal(want.codes, got.codes) and torch.equal(want.scale, got.scale)
+    live = P.PLACEMENT.ram_live
+    del out, pool, result, arena, want, others, got, runner
+    assert P.PLACEMENT.ram_live < live or not in_place  # the RAM goes back to the budget with the last slot of a chunk
+
+
+def test_split_batches_share_files(tmp_path, monkeypatch):
+    monkeypatch.setenv("AR_POOL_COMPRESS", "int8")
+    monkeypatch.setenv("AR_POOL_DIR", str(tmp_path))
+    monkeypatch.delenv("AR_POOL_RAM_GB", raising=False)
+    rows = [_hidden(t=n, seed=n) for n in (64, 200, 90)]
+    slots = [P.pack_split(r)[0] for r in rows]
+    assert len({id(s.store[0]) for s in slots}) == 1
+    for r, s in zip(rows, slots):
+        assert torch.equal(s.dequantize(), P.PackedActivation.from_tensor(r).dequantize())
+
+
+def test_pool_file_errors_reach_the_caller(tmp_path, monkeypatch):
+    monkeypatch.setenv("AR_POOL_DIR", str(tmp_path))
+    x = _hidden()
+    slot = P.PackedArena(x, 1).take()
+    file, offset, nbytes = slot.store
+    slot.store = (file, 1 << 40, nbytes)  # past the end: nothing to read there
+    io = P.PoolFileIO([slot], [[0]])
+    with pytest.raises(OSError):
+        io.read(0)
+    io.close()

@@ -84,7 +84,7 @@ class _HostBatchPrefetcher:
         # A copy from pageable memory (a pool file: maybe a read from the drive) blocks the caller. A thread
         # collects those micro batches in page-locked memory, and the training thread only starts the transfers.
         self.reads, self.reader = {}, None
-        if any(self._pageable(pool, i) for pool in (inputs, outputs) for i in {j for idx in plan[:8] for j in idx}):
+        if any(self._pageable(pool, i) for pool in (inputs, outputs) for i in {j for idx in plan for j in idx}):
             self.reader = ThreadPoolExecutor(1, thread_name_prefix="bap-read")
         self.inputs, self.outputs, self.plan = inputs, outputs, plan
         self.device = torch.device(device)

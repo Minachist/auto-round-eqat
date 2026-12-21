@@ -330,6 +330,13 @@ def build_quantize_parser(*, prog: str = "auto_round quantize") -> argparse.Argu
         help="Keep the calibration pools in files in this directory instead of host memory (AR_POOL_DIR).",
     )
     rt.add_argument(
+        "--pool_ram_gb",
+        default=None,
+        type=float,
+        help="With --pool_int8 and --pool_dir: the first this many GiB of the pools stay in page-locked host memory, "
+        "the rest goes to the files (AR_POOL_RAM_GB). Per process: under torchrun every rank takes as much.",
+    )
+    rt.add_argument(
         "--calibration_data_device",
         default="auto",
         type=str,
