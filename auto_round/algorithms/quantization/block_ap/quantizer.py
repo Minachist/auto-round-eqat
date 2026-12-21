@@ -26,6 +26,7 @@ import torch
 
 from auto_round.algorithms.quantization.block_ap import expert_parallel as _ep
 from auto_round.algorithms.quantization.block_ap.config import BlockAPConfig
+from auto_round.algorithms.quantization.block_ap.expert_stack import stack_wrappers
 from auto_round.algorithms.quantization.block_ap.wrapper import WrapperLinearBlockAP
 from auto_round.algorithms.quantization.sign_round.quantizer import SignRoundQuantizer, resolve_loss_device
 from auto_round.algorithms.registry import register_quantizer
@@ -71,10 +72,11 @@ class _HostBatchPrefetcher:
 
     ``plan`` is the whole sequence of micro-batch sample indices (drawn up front from the
     same sampler, so the order is unchanged). While micro batch ``k`` computes, the copies
-    of ``k + 1`` run on the copy stream.
+    of ``k + 1`` run on the copy stream. ``dim=1`` joins the samples along the tokens (rows of any lengths).
     """
 
-    def __init__(self, inputs, outputs, plan, device, loss_device):
+    def __init__(self, inputs, outputs, plan, device, loss_device, dim=0):
+        self.dim = dim
         self.inputs, self.outputs, self.plan = inputs, outputs, plan
         self.device = torch.device(device)
         self.loss_device = torch.device(loss_device) if loss_device is not None else self.device
@@ -82,9 +84,10 @@ class _HostBatchPrefetcher:
         self.pending = {}
         self._submit(0)
 
-    @staticmethod
-    def _gather(pool, idx, device):
+    def _gather(self, pool, idx, device):
         first = pool[idx[0]]
+        if self.dim == 1:
+            return torch.cat([pool[i].to(device, non_blocking=True) for i in idx], dim=1)
         n0 = first.shape[0]
         out = torch.empty((n0 * len(idx),) + tuple(first.shape[1:]), dtype=first.dtype, device=device)
         for j, i in enumerate(idx):
@@ -305,29 +308,33 @@ def _ep_clip_grad_norm(dense, local_experts, max_norm, device):
     import torch.distributed as dist
 
     def sq(params):
-        gs = [p.grad.detach().float().pow(2).sum() for p in params if p.grad is not None]
-        return torch.stack(gs).sum() if gs else torch.zeros((), device=device)
+        gs = [p.grad.detach() for p in params if p.grad is not None]
+        return torch.stack(torch._foreach_norm(gs)).float().pow(2).sum() if gs else torch.zeros((), device=device)
 
     ep_sq = sq(local_experts).to(device)
     dist.all_reduce(ep_sq, op=dist.ReduceOp.SUM)
     total = (sq(dense).to(device) + ep_sq).sqrt()
     coef = (max_norm / (total + 1e-6)).clamp(max=1.0)
     for p in list(dense) + list(local_experts):
-        if p.grad is not None:
+        if p.grad is None:
+            continue
+        if getattr(p, "bap_members", None):
+            p.bap_grad_scale = coef.to(p.grad.device, torch.float32)  # the fused AdamW kernel applies it
+        else:
             p.grad.mul_(coef.to(p.grad.device, p.grad.dtype))
     return total
 
 
-def _cat_to(parts, device):
+def _cat_to(parts, device, dim=0):
     if len({p.device for p in parts}) > 1:  # int8 pools split over RAM and the GPU (AR_POOL_VRAM_GB)
         parts = [p.to(device, non_blocking=True) for p in parts]
-    return torch.cat(parts, dim=0).to(device, non_blocking=True)
+    return torch.cat(parts, dim=dim).to(device, non_blocking=True)
 
 
-def _gather_pair(inputs, outputs, indices, device, loss_device):
+def _gather_pair(inputs, outputs, indices, device, loss_device, dim=0):
     """Inputs and targets of ``indices`` from list pools, as single tensors on the devices."""
-    x = _cat_to([inputs[i] for i in indices], device)
-    ref = _cat_to([outputs[i] for i in indices], loss_device or device)
+    x = _cat_to([inputs[i] for i in indices], device, dim)
+    ref = _cat_to([outputs[i] for i in indices], loss_device or device, dim)
     return x, ref
 
 
@@ -390,6 +397,22 @@ class BlockAPQuantizer(SignRoundQuantizer):
         self.train_fp_params = config.train_fp_params
         self._block_ap_config = config
 
+    def _join_steps(self, plan, pool, cap, device):
+        """The micro batches of every step repacked to join up to ``cap`` tokens. A step has as many as the rank that
+        needs the most: under expert parallel every rank runs the same number of forwards."""
+        rows = [[i for chunk in chunks for i in chunk] for chunks in plan]
+        packs = [_ep.pack_rows([int(pool[i].shape[1]) for i in idx], cap) for idx in rows]
+        most = [max(n) for n in zip(*_ep.gather_ints([len(p) for p in packs], device))]
+        logger.info(
+            "Block-AP joined rows: %.2f forwards per step (up to %d tokens) for %d rows",
+            sum(most) / max(1, len(most)),
+            cap,
+            len(rows[0]),
+        )
+        return [
+            [[idx[j] for j in pack] for pack in _ep.split_packs(p, n)] for idx, p, n in zip(rows, packs, most)
+        ]
+
     @contextmanager
     def block_forward_context(self, block, fp_inputs=None):
         """The whole per-block pipeline (reference collection, tuning, output collection) of the composer
@@ -407,15 +430,37 @@ class BlockAPQuantizer(SignRoundQuantizer):
         plans = []
         try:
             plans = self._ep_attach(block, fp_inputs)
+            self._set_row_packs(block, fp_inputs, bool(plans))
             yield
             for module, plan in plans:
                 self._ep_report(module, plan)
                 _ep.gather_to_rank0(module, plan)
         finally:
+            self.block_forward.row_packs = None
             for module, _ in plans:
                 _ep.detach(module)
             if restore is not None:
                 restore()
+
+    def _joins_rows(self, block, pool) -> bool:
+        """Whether this block's forwards take several rows joined along the tokens (``micro_tokens``)."""
+        return (
+            self._block_ap_config.micro_tokens is not None
+            and getattr(block, "supports_row_lengths", False)
+            and isinstance(pool, list)
+            and bool(pool)
+            and all(torch.is_tensor(t) and t.dim() == 3 and t.shape[0] == 1 for t in pool)
+        )
+
+    def _set_row_packs(self, block, fp_inputs, ep_on: bool) -> None:
+        """The collections' forwards: consecutive samples joined up to ``micro_tokens``, the same packs on every rank."""
+        self.block_forward.row_packs = None
+        if not (ep_on and self._joins_rows(block, fp_inputs)):
+            return
+        lengths = [int(t.shape[1]) for t in fp_inputs]
+        self.block_forward.row_packs = _ep.consecutive_packs(
+            _ep.gather_ints(lengths, device_manager.device), self._block_ap_config.micro_tokens
+        )
 
     def _ep_attach(self, block, fp_inputs) -> list:
         """Make the block's unfused MoE experts expert parallel (torchrun only); [(module, plan)]."""
@@ -571,6 +616,32 @@ class BlockAPQuantizer(SignRoundQuantizer):
                 picked.append((full, param))
         return picked
 
+    @torch.no_grad()
+    def _load_tuned_block(self, block, block_name, wrappers, ddp, device) -> bool:
+        """Fill the wrappers and the trained fp parameters from the shards of an interrupted run (``tuned_blocks``).
+        Returns False, with nothing changed, unless every rank finds all of its tensors there."""
+        from auto_round.algorithms.quantization.block_ap.init_source import ShardTensors
+
+        if getattr(self, "_tuned_shards", None) is None:
+            self._tuned_shards = ShardTensors(self._block_ap_config.tuned_blocks)
+        shards = self._tuned_shards
+        prefix = block_name + "."
+        names = {id(m): prefix + n for n, m in block.named_modules()}
+        linears = [(w, names[id(w)]) for w in wrappers]
+        fp_named = self._fp_trainable_params(block)
+        found = all(shards.has_linear(n) for _, n in linears) and all(prefix + n in shards for n, _ in fp_named)
+        if ddp:
+            from auto_round.parallel.distributed import all_reduce_values, dp_world_size
+
+            found = round(all_reduce_values([float(found)], device)[0]) == dp_world_size()
+        if not found:
+            return False
+        for w, name in linears:
+            w.set_quantized(*shards.linear(name, w.bits, w.sym))
+        for name, param in fp_named:
+            param.copy_(shards[prefix + name].to(param.device, param.dtype))
+        return True
+
     # ------------------------------------------------------------------ main loop
     def quantize_block(
         self,
@@ -717,6 +788,9 @@ class BlockAPQuantizer(SignRoundQuantizer):
                     f"Block-AP expert parallel: batch_size x gradient_accumulate_steps ({global_batch}) must be a "
                     f"multiple of the ranks ({world}) so that every rank runs the same micro batches"
                 )
+        if cfg.tuned_blocks and self._load_tuned_block(block, block_ctx.block_name, wrappers, ddp, device):
+            logger.infoclean(f"Block-AP {block_ctx.block_name}: taken from {cfg.tuned_blocks}, not trained")
+            return {}
         # the linears of a block train jointly: with epochs per bit width it takes those of its lowest-bit one
         epochs = cfg.epochs_for(min(w.bits for w in wrappers))
         total_steps = epochs * steps_per_epoch
@@ -741,8 +815,14 @@ class BlockAPQuantizer(SignRoundQuantizer):
         # ---- parameter groups: scale, zero point, weights (per lr), fp params ----
         for param in block.parameters():
             param.requires_grad_(False)
+        # the experts' tensors go into stacks: one kernel per ~32 experts in the fake quantization and the optimizer
+        stacks = stack_wrappers(ep_wrappers) if ep_wrappers and cfg.fused_qdq and all(w.fused for w in wrappers) else []
+        units = stacks + dense_wrappers if stacks else wrappers  # what the optimizer step loops over
+        for wrapper in ep_wrappers if stacks else []:
+            wrapper.weight_param().requires_grad_(True)  # the anchor of its forward; its .grad stays None
+        _memlog("stacked", f"{len(stacks)} stacks")
         scale_params, zero_params, weight_groups = [], [], {}
-        for wrapper in wrappers:
+        for wrapper in units:
             scale_params.append(wrapper.scale_param())
             if wrapper.zero_point is not None:
                 zero_params.append(wrapper.zero_point)
@@ -778,7 +858,7 @@ class BlockAPQuantizer(SignRoundQuantizer):
             add_group(scale_params, block_scale_lr, "scale")
             add_group(zero_params, cfg.zero_lr(), "zero", cfg.zero_eps())
         bf16_states = cfg.adam_state_dtype == "bf16"
-        ep_weight_ids = {id(w.weight_param()) for w in ep_wrappers}
+        ep_weight_ids = {id(w.weight_param()) for w in (stacks or ep_wrappers)}
         for lr, params in weight_groups.items():
             if bf16_states and ep_on:
                 # only this rank's experts: the replicated linears stay fp32 (and their updates identical across ranks)
@@ -790,7 +870,7 @@ class BlockAPQuantizer(SignRoundQuantizer):
         trainable = [p for g in groups for p in g["params"]]
         cached = cfg.fused_qdq and all(w.fused for w in wrappers)
         fused_adam = cached and all(p.is_cuda for p in trainable)
-        if bf16_states:
+        if bf16_states or stacks:
             from auto_round.algorithms.quantization.block_ap.optim import AdamWStates
 
             # the same seed on every rank: replicated bf16-state parameters get the same rounding noise
@@ -803,12 +883,12 @@ class BlockAPQuantizer(SignRoundQuantizer):
             dtype = wrappers[0].orig_layer.weight.dtype
             if dtype not in (torch.bfloat16, torch.float16):
                 dtype = torch.bfloat16
-            for wrapper in wrappers:
+            for wrapper in units:
                 wrapper.enable_cache(dtype)
 
         def refresh():
             if cached:
-                for wrapper in wrappers:
+                for wrapper in units:
                     wrapper.refresh()
 
         # for the end-of-block report: where the grid started
@@ -818,7 +898,7 @@ class BlockAPQuantizer(SignRoundQuantizer):
         # weight trust box (in grid steps of the initial scale)
         trust = []
         if cfg.weight_trust > 0:
-            for wrapper in wrappers:
+            for wrapper in units:
                 w = wrapper.weight_param()
                 half = wrapper.trust_halfwidth(cfg.weight_trust)
                 init = w.detach().clone()
@@ -998,12 +1078,15 @@ class BlockAPQuantizer(SignRoundQuantizer):
             optimizer.zero_grad(set_to_none=True)
             # the whole sample order up front (the same draws as drawing it step by step)
             plan = [step_chunks(t) for t in range(total_steps)]
+            joined = ep_on and self._joins_rows(block, active_inputs)
+            if joined:
+                plan = self._join_steps(plan, active_inputs, cfg.micro_tokens, device)
             flat = [chunk for chunks in plan for chunk in chunks]
             prefetcher = None
             if cached and flat and _on_host(active_inputs) and _on_host(fp_outputs) and str(device).startswith("cuda"):
-                prefetcher = _HostBatchPrefetcher(active_inputs, fp_outputs, flat, device, loss_device)
+                prefetcher = _HostBatchPrefetcher(active_inputs, fp_outputs, flat, device, loss_device, dim=int(joined))
             reducer = _GradReducer(dense_wrappers, fp_masters, _comm_dtype(cfg)) if ddp else None
-            ep_ids = {id(p) for w in ep_wrappers for p in w.parameters()}
+            ep_ids = {id(p) for w in (stacks or ep_wrappers) for p in w.parameters()}
             dense_trainable = [p for p in trainable if id(p) not in ep_ids]
             ep_trainable = [p for p in trainable if id(p) in ep_ids]
             micro = 0
@@ -1016,21 +1099,28 @@ class BlockAPQuantizer(SignRoundQuantizer):
                     if prefetcher is not None:
                         x, ref = prefetcher.get(micro)
                     else:
-                        x, ref = _gather_pair(active_inputs, fp_outputs, indices, device, loss_device)
+                        x, ref = _gather_pair(active_inputs, fp_outputs, indices, device, loss_device, int(joined))
                     # one forward for the whole micro batch (the runner would split it into batch_size
                     # pieces, and each piece would accumulate into the weight-gradient buffers again)
+                    lengths = [int(active_inputs[i].shape[1]) for i in indices] if joined else None
                     pred = self.block_forward.forward_batch(
-                        block, x, active_inputs, input_others, indices, tuning.forward_device
+                        block, x, active_inputs, input_others, indices, tuning.forward_device, row_lengths=lengths
                     )
                     if loss_device is not None:
                         pred = pred.to(loss_device)
-                    loss = block_loss(pred, ref, indices)
+                    if joined:
+                        # the mean over the rows of each row's own loss, as with one micro batch per row
+                        rows = zip(pred.split(lengths, dim=1), ref.split(lengths, dim=1), indices)
+                        losses = [block_loss(p, r, [i]) for p, r, i in rows]
+                    else:
+                        losses = [block_loss(pred, ref, indices)]
                     if t < 2:
                         _memlog(f"step {t} micro {c} forward")
-                    (loss * (len(indices) / global_batch)).backward()
+                    weight = len(indices) / len(losses) / global_batch
+                    (torch.stack(losses).sum() * weight if joined else losses[0] * weight).backward()
                     if t < 2:
                         _memlog(f"step {t} micro {c} backward")
-                    step_losses.append(loss.detach().float())
+                    step_losses.extend(loss.detach().float() for loss in losses)
                     micro += 1
                 if step_losses:
                     values = torch.stack(step_losses)
@@ -1052,7 +1142,7 @@ class BlockAPQuantizer(SignRoundQuantizer):
                         reducer.check_in_sync([w._gbuf for w in reducer.order], f"step {step} gradient buffers")
                         reducer.check_in_sync(dense_trainable, f"step {step} parameters before the update")
                 if cached:
-                    for wrapper in wrappers:
+                    for wrapper in units:
                         wrapper.backward_qdq()
                 if self.clip_grad > 0:
                     if ep_on:
@@ -1076,7 +1166,7 @@ class BlockAPQuantizer(SignRoundQuantizer):
                             e.lerp_(p.detach(), 1 - decay)
                 refresh()
                 if cached:
-                    for wrapper in wrappers:
+                    for wrapper in units:
                         wrapper.begin_step()
                 if reducer is not None and step % steps_per_epoch == 0:
                     reducer.check_in_sync(dense_trainable)  # this rank's experts differ from the others' by design
@@ -1109,7 +1199,7 @@ class BlockAPQuantizer(SignRoundQuantizer):
             ]
             logger.info("[memlog] after training: fp32 params/buffers in the block (%d): %s", len(f32), f32[:12])
         if cached:
-            for wrapper in wrappers:
+            for wrapper in units:
                 wrapper.disable_cache()
         # the parameters to keep: best evaluated state, else the EMA, else the last step
         if selecting:

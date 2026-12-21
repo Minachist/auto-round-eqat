@@ -181,6 +181,25 @@ class WrapperLinearBlockAP(torch.nn.Module):
         self._released = (tuple(w.shape), w.dtype, w.device)
         w.data = torch.empty(0, dtype=w.dtype, device=w.device)
 
+    @torch.no_grad()
+    def set_quantized(self, q: torch.Tensor, scale: torch.Tensor) -> None:
+        """Hold exactly these integers and signed scales (symmetric), as if training had ended there."""
+        if q.shape != (self.out_features, self.in_features) or scale.shape != self.s0.shape:
+            raise ValueError(
+                f"stored weight {tuple(q.shape)} with scales {tuple(scale.shape)}; this layer is "
+                f"{(self.out_features, self.in_features)} with {tuple(self.s0.shape)}"
+            )
+        q, scale = q.to(self.device, torch.float32), scale.to(self.device, torch.float32)
+        signed = q.view(self.out_features, -1, self.group_size) * torch.sign(scale).unsqueeze(-1)
+        self.s0.copy_(scale.abs())
+        if self.param_mode == "abs":
+            self.scale.copy_(scale)
+            self.weight.copy_((signed * self.s0.unsqueeze(-1)).reshape_as(self.weight))
+        else:
+            self.scale_sign.copy_(torch.sign(scale))
+            self.log_scale.copy_(scale.abs().log())
+            self.u.copy_(signed.reshape_as(self.u))
+
     # ------------------------------------------------------------------ parameters
     def weight_param(self) -> torch.nn.Parameter:
         """The trained tensor that carries the weight (``weight`` or ``u``)."""

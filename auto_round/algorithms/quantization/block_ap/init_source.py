@@ -79,3 +79,38 @@ class CompressedTensorsInit:
             # compressed-tensors stores signed integers; AutoRound's asym zero point is unsigned
             zero_point = (zp + 2 ** (self.bits - 1)).float()
         return q, scale, zero_point
+
+
+class ShardTensors:
+    """The tensors in a directory of safetensors shards that has no index yet (a run that was stopped)."""
+
+    def __init__(self, path: str) -> None:
+        from safetensors import safe_open
+
+        self.path = path
+        self._where = {}
+        for name in sorted(os.listdir(path)):
+            if name.endswith(".safetensors"):
+                handle = safe_open(os.path.join(path, name), framework="pt")
+                self._where.update({key: handle for key in handle.keys()})
+        if not self._where:
+            raise ValueError(f"Block-AP tuned_blocks: no safetensors shard in {path}")
+
+    def __contains__(self, key: str) -> bool:
+        return key in self._where
+
+    def __getitem__(self, key: str) -> torch.Tensor:
+        return self._where[key].get_tensor(key)
+
+    def has_linear(self, name: str) -> bool:
+        return all(f"{name}.{part}" in self for part in ("weight_packed", "weight_shape", "weight_scale"))
+
+    def linear(self, name: str, bits: int, sym: bool) -> tuple[torch.Tensor, torch.Tensor]:
+        """Integers ``[out, in]`` and scales ``[out, groups]`` of a symmetric pack-quantized linear."""
+        from compressed_tensors.compressors.pack_quantized.helpers import unpack_from_int32
+
+        if not sym or f"{name}.weight_zero_point" in self:
+            raise NotImplementedError("Block-AP tuned_blocks supports symmetric quantization only")
+        shape = torch.Size(self[f"{name}.weight_shape"].tolist())
+        packed = self[f"{name}.weight_packed"]
+        return unpack_from_int32(packed, bits, shape), self[f"{name}.weight_scale"].float()

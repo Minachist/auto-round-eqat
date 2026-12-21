@@ -475,6 +475,12 @@ class BlockForwardRunner:
         bs = max(1, int(os.environ.get("AR_COLLECT_BATCH") or self.batch_size))
         n = len(inputs)
         chunks = [list(range(i, min(n, i + bs))) for i in range(0, n, bs)]
+        # rows joined along the tokens (the quantizer sets the packs for blocks that support it)
+        joined = getattr(self, "row_packs", None)
+        if joined is not None:
+            if sum(map(len, joined)) != n:
+                raise RuntimeError(f"row packs of {sum(map(len, joined))} samples for a pool of {n}")
+            chunks = joined
         copy_stream = torch.cuda.Stream(fwd_device)
         d2h_stream = torch.cuda.Stream(fwd_device)
         main = torch.cuda.current_stream(fwd_device)
@@ -483,7 +489,9 @@ class BlockForwardRunner:
             with torch.cuda.stream(copy_stream):
                 first = inputs[idx[0]]
                 n0 = first.shape[self.batch_dim] if first.dim() > self.batch_dim else 1
-                if self.batch_dim != 0 or any(inputs[i].shape != first.shape for i in idx):
+                if joined is not None:
+                    x = torch.cat([inputs[i].to(fwd_device, non_blocking=True) for i in idx], dim=1)
+                elif self.batch_dim != 0 or any(inputs[i].shape != first.shape for i in idx):
                     parts = [inputs[i] for i in idx]
                     if len({p.device for p in parts}) > 1:  # int8 pools split over RAM and the GPU (AR_POOL_VRAM_GB)
                         parts = [p.to(fwd_device, non_blocking=True) for p in parts]
@@ -519,9 +527,8 @@ class BlockForwardRunner:
             x.record_stream(main)
             if c + 1 < len(chunks):
                 staged = stage(chunks[c + 1])
-            _, batch_others = self._select_batch(
-                inputs, input_others, torch.tensor(idx, dtype=torch.long), gather_inputs=False
-            )
+            lengths = [inputs[i].shape[1] for i in idx] if joined is not None else None
+            batch_others = self._joined_others(inputs, input_others, torch.tensor(idx, dtype=torch.long), lengths)
             raw_output = self._forward_one_batch(block, x, batch_others, eager=eager)
             if c == 0 and self._get_output_dict(raw_output, block):
                 main.synchronize()
@@ -531,7 +538,7 @@ class BlockForwardRunner:
             done.record(main)
             d2h_stream.wait_event(done)
             with torch.cuda.stream(d2h_stream):
-                for piece in self.split_outputs(output):
+                for piece in self.split_outputs(output) if joined is None else output.split(lengths, dim=1):
                     src = inputs[len(outputs)]
                     if compress and piece.dtype == torch.float32 and src.dtype in (torch.bfloat16, torch.float16):
                         # a trained block can hand back fp32 hidden states for bf16 inputs (the reference chain stays
@@ -588,20 +595,29 @@ class BlockForwardRunner:
             PLACEMENT.report()
         return outputs
 
-    def forward_batch(self, block, hidden_states, inputs, input_others, indices, cache_device=None):
+    def forward_batch(self, block, hidden_states, inputs, input_others, indices, cache_device=None, row_lengths=None):
         """Forward one batch whose hidden states are already gathered on the device.
 
         ``hidden_states`` are the samples ``indices`` of the list pool ``inputs`` (e.g. staged by
-        a prefetcher); the kwargs are selected from ``input_others`` as in :meth:`forward`.
+        a prefetcher); the kwargs are selected from ``input_others`` as in :meth:`forward`. ``row_lengths``: the
+        samples are joined along the tokens, for a block that declares ``supports_row_lengths``.
         """
         if not isinstance(indices, torch.Tensor):
             indices = torch.tensor(indices, dtype=torch.long)
-        _, batch_others = self._select_batch(inputs, input_others, indices, gather_inputs=False)
+        batch_others = self._joined_others(inputs, input_others, indices, row_lengths)
         raw_output = self._forward_one_batch(block, hidden_states, batch_others)
         if self.parallel_execution is not None and self.parallel_execution.is_tp:
             raw_output = self.parallel_execution.replicated(raw_output)
         output = self._normalize_output(raw_output, block)
         return output if cache_device is None else output.to(cache_device)
+
+    def _joined_others(self, inputs, input_others, indices, row_lengths) -> dict:
+        """The kwargs of a forward; for joined samples those of the first one plus ``row_lengths``."""
+        if row_lengths is None:
+            return self._select_batch(inputs, input_others, indices, gather_inputs=False)[1]
+        others = dict(self._select_batch(inputs, input_others, indices[:1], gather_inputs=False)[1])
+        others["row_lengths"] = list(row_lengths)
+        return others
 
     # ── Input selection ──────────────────────────────────────────────────────
 

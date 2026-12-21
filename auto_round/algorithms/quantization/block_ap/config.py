@@ -176,6 +176,13 @@ class BlockAPConfig(SignRoundConfig):
             (written back with stochastic rounding, ``optim.py``), saving 4 bytes per weight. Under expert parallel
             only the experts this rank owns get bf16 moments (the replicated linears are small and stay fp32).
             Scale, zero point and fp parameters keep fp32 moments.
+        micro_tokens: Join the rows of a step (and of the collections) along the tokens, up to this many tokens per
+            forward, instead of one forward per micro batch. For rows of different lengths under expert parallel,
+            whose cost per forward does not depend on the length; blocks that cannot take joined rows
+            (``supports_row_lengths``) keep the micro batches. The loss stays the mean over the rows.
+            Set it to what fits: the longest row or more. ``None``: off.
+        tuned_blocks: Directory with the shards of an interrupted run of the same settings. A block whose tensors are
+            all there takes its quantized weights and trained fp parameters from them and is not trained again.
         fused_norm: Run the block's RMSNorms (the Qwen3.5 family's zero-centred and gated ones) with
             fused Triton kernels in the reference collection, the tuning and the output collection
             alike (CUDA only; about 1 in 10^5 outputs differs from eager by one bf16 ulp, from the
@@ -216,8 +223,12 @@ class BlockAPConfig(SignRoundConfig):
         expert_parallel: str = "auto",
         train_router: bool = False,
         adam_state_dtype: str = "fp32",
+        micro_tokens: int | None = None,
+        tuned_blocks: str | None = None,
         **kwargs,
     ) -> None:
+        if micro_tokens is not None and int(micro_tokens) <= 0:
+            raise ValueError("`micro_tokens` must be >= 1")
         if adam_state_dtype not in ("fp32", "bf16"):
             raise ValueError(f"`adam_state_dtype` must be 'fp32' or 'bf16', got {adam_state_dtype!r}")
         if expert_parallel not in ("auto", "off"):
@@ -297,6 +308,8 @@ class BlockAPConfig(SignRoundConfig):
         self.expert_parallel = expert_parallel
         self.train_router = bool(train_router)
         self.adam_state_dtype = adam_state_dtype
+        self.micro_tokens = None if micro_tokens is None else int(micro_tokens)
+        self.tuned_blocks = tuned_blocks
 
     @classmethod
     def register_args(cls, registry) -> None:
@@ -468,6 +481,20 @@ class BlockAPConfig(SignRoundConfig):
             default=False,
             action="boolean_optional",
             help="Train the MoE router weights.",
+        )
+        add(
+            "--bap_micro_tokens",
+            field="micro_tokens",
+            default=None,
+            type=int,
+            help="Join the rows of a step along the tokens, up to this many per forward (torchrun, expert parallel).",
+        )
+        add(
+            "--bap_tuned_blocks",
+            field="tuned_blocks",
+            default=None,
+            type=str,
+            help="Directory with the shards of an interrupted run: blocks complete there are not trained again.",
         )
         add(
             "--bap_adam_state_dtype",

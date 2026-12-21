@@ -19,6 +19,14 @@ import math
 
 import torch
 
+try:  # pragma: no cover - import guard
+    import triton
+    import triton.language as tl
+
+    HAS_TRITON = True
+except Exception:  # pragma: no cover
+    HAS_TRITON = False
+
 _LOW16 = -65536  # 0xFFFF0000 as int32: keeps the bits a bf16 holds
 
 
@@ -35,6 +43,57 @@ def store_bf16_stochastic(dst: torch.Tensor, src: torch.Tensor, generator: torch
     dst.copy_((bits + noise).bitwise_and_(_LOW16).view(torch.float32))
 
 
+if HAS_TRITON:
+
+    @triton.jit
+    def _adamw_stack_kernel(
+        P,
+        G,
+        M,
+        V,
+        HYPER,
+        COEF,
+        N,
+        SEED,
+        BETA1,
+        BETA2,
+        EPS,
+        DECAY,
+        BF16: tl.constexpr,
+        CLIP: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        member = tl.program_id(1)
+        live = tl.load(HYPER + member * 3) != 0.0
+        if live:
+            step_size = tl.load(HYPER + member * 3 + 1)
+            root_bias2 = tl.load(HYPER + member * 3 + 2)
+            inner = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+            mask = inner < N
+            offs = member.to(tl.int64) * N + inner
+            g = tl.load(G + offs, mask=mask, other=0.0)
+            if CLIP:
+                g = g * tl.load(COEF)
+            p = tl.load(P + offs, mask=mask, other=0.0) * DECAY
+            m = tl.load(M + offs, mask=mask, other=0.0).to(tl.float32)
+            v = tl.load(V + offs, mask=mask, other=0.0).to(tl.float32)
+            m = m + (g - m) * (1.0 - BETA1)
+            v = v * BETA2 + g * g * (1.0 - BETA2)
+            tl.store(P + offs, p - step_size * m / (tl.sqrt(v) / root_bias2 + EPS), mask=mask)
+            if BF16:
+                # stochastic rounding as in store_bf16_stochastic; 2 x 16 random bits from a hash of the position
+                h = offs.to(tl.uint32) * 0x9E3779B1 + SEED
+                h = (h ^ (h >> 16)) * 0x85EBCA6B
+                h = (h ^ (h >> 13)) * 0xC2B2AE35
+                h = h ^ (h >> 16)
+                mb = (m.to(tl.uint32, bitcast=True) + (h & 0xFFFF)) & 0xFFFF0000
+                vb = (v.to(tl.uint32, bitcast=True) + (h >> 16)) & 0xFFFF0000
+                m = mb.to(tl.float32, bitcast=True)
+                v = vb.to(tl.float32, bitcast=True)
+            tl.store(M + offs, m.to(M.dtype.element_ty), mask=mask)
+            tl.store(V + offs, v.to(V.dtype.element_ty), mask=mask)
+
+
 class AdamWStates(torch.optim.Optimizer):
     """AdamW (decoupled weight decay, bias-corrected) with a per-group ``state_dtype``.
 
@@ -46,7 +105,12 @@ class AdamWStates(torch.optim.Optimizer):
     The random stream is one generator per device seeded with ``seed``: under data parallelism the
     replicated parameters stay identical across ranks as long as every rank steps the same bf16-state
     parameters in the same order (Block-AP keeps the expert-parallel experts, which differ by rank, as the
-    only bf16 groups in that case, or replicates all of them)."""
+    only bf16 groups in that case, or replicates all of them).
+
+    A parameter with ``bap_members`` (an :class:`ExpertStack`'s) holds that many experts along its first dimension
+    and is updated by one fused kernel with the same arithmetic. Each expert has its own step count, and the ones
+    ``bap_live`` marks as without a gradient are left alone. ``bap_grad_scale`` (a 0-dim tensor, the clipping
+    factor) multiplies the gradient on the way in."""
 
     def __init__(self, params, lr=1e-3, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.0, seed: int = 0):
         defaults = dict(lr=lr, betas=betas, eps=eps, weight_decay=weight_decay, state_dtype=torch.float32)
@@ -69,12 +133,16 @@ class AdamWStates(torch.optim.Optimizer):
         if closure is not None:
             with torch.enable_grad():
                 loss = closure()
+        stacks = []
         for group in self.param_groups:
             beta1, beta2 = group["betas"]
             lr, eps, wd = group["lr"], group["eps"], group["weight_decay"]
             sdtype = group.get("state_dtype") or torch.float32
             for p in group["params"]:
                 if p.grad is None:
+                    continue
+                if getattr(p, "bap_members", None):
+                    stacks.append((group, p))
                     continue
                 grad = p.grad if p.grad.dtype == torch.float32 else p.grad.float()
                 state = self.state[p]
@@ -103,4 +171,55 @@ class AdamWStates(torch.optim.Optimizer):
                     p.addcdiv_(m, denom, value=-lr / bias1)
                 else:
                     p.copy_(p.float().addcdiv_(m, denom, value=-lr / bias1))
+        if stacks:
+            self._step_stacks(stacks)
         return loss
+
+    def _step_stacks(self, stacks) -> None:
+        if not HAS_TRITON:
+            raise RuntimeError("expert stacks need Triton")
+        hyper, jobs = [], []
+        for group, p in stacks:
+            state = self.state[p]
+            sdtype = group.get("state_dtype") or torch.float32
+            members = p.bap_members
+            if not state:
+                state["step"] = [0] * members
+                state["index"] = len(self.state)
+                state["exp_avg"] = torch.zeros_like(p, dtype=sdtype, memory_format=torch.preserve_format)
+                state["exp_avg_sq"] = torch.zeros_like(p, dtype=sdtype, memory_format=torch.preserve_format)
+            beta1, beta2 = group["betas"]
+            live = getattr(p, "bap_live", None) or [True] * members
+            for k in range(members):
+                state["step"][k] += int(live[k])
+                t = max(1, state["step"][k])
+                hyper.append((float(live[k]), group["lr"] / (1 - beta1**t), math.sqrt(1 - beta2**t)))
+            jobs.append((group, p, state, members))
+        self._stack_steps = getattr(self, "_stack_steps", 0) + 1
+        # every stack's per-expert numbers in one copy to the device
+        device = stacks[0][1].device
+        hyper = torch.tensor(hyper, dtype=torch.float32).pin_memory().to(device, non_blocking=True)
+        start = 0
+        for group, p, state, members in jobs:
+            n = p.numel() // members
+            coef = getattr(p, "bap_grad_scale", None)
+            seed = hash((self._seed, self._stack_steps, state["index"])) & 0x7FFFFFFF
+            _adamw_stack_kernel[(triton.cdiv(n, 4096), members)](
+                p,
+                p.grad,
+                state["exp_avg"],
+                state["exp_avg_sq"],
+                hyper[start : start + members],
+                coef if coef is not None else hyper,
+                n,
+                seed,
+                group["betas"][0],
+                group["betas"][1],
+                group["eps"],
+                1.0 - group["lr"] * group["weight_decay"],
+                BF16=state["exp_avg"].dtype == torch.bfloat16,
+                CLIP=coef is not None,
+                BLOCK=4096,
+                num_warps=4,
+            )
+            start += members
