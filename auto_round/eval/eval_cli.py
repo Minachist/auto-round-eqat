@@ -248,6 +248,13 @@ class EvalArgumentParser(argparse.ArgumentParser):
             help="Keep the reference's states in DIR/<label>/ and reuse them on later runs with the same reference and "
             "data (without it they stay in host memory for this run).",
         )
+        kld_args.add_argument(
+            "--kld_micro_tokens",
+            default=0,
+            type=int,
+            metavar="N",
+            help="Mistral 5: join the rows into forwards of up to N tokens per GPU (0: one row per forward).",
+        )
         kld_args.add_argument("--kld_output", default=None, type=str, help="Write the KL results as JSON here.")
 
 

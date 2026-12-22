@@ -62,6 +62,7 @@ from auto_round.modeling.mistral_large5 import (
     MistralLarge5KeyMapper,
     MistralLarge5RMSNorm,
     WideResidualReadout,
+    clamped_relu2,
     dequantize_mxfp4_e8m0,
     parameter_name,
 )
@@ -161,8 +162,11 @@ def load_ml5_config(model_dir: str) -> MistralLarge5Config:
 
 # ------------------------------------------------------------------ indexer replay
 class ML5IndexerReplay:
+    """The top-k of a recorded forward, given back in the recomputing one. A layer selects once per row, so each key
+    holds the results of its calls in order."""
+
     mode: str | None = None
-    cache: dict[int, torch.Tensor | None] = {}
+    cache: dict[int, list[torch.Tensor | None]] = {}
 
     @classmethod
     def install(cls):
@@ -173,10 +177,10 @@ class ML5IndexerReplay:
         def select_topk(self, hidden_states: torch.Tensor):
             key = getattr(self, "_e2e_key", None)
             if cls.mode == "replay" and key in cls.cache:
-                return cls.cache[key]
+                return cls.cache[key].pop(0)
             out = orig(self, hidden_states)
             if cls.mode == "record" and key is not None:
-                cls.cache[key] = out.detach() if out is not None else None
+                cls.cache.setdefault(key, []).append(out.detach() if out is not None else None)
             return out
 
         select_topk._e2e_replay = True
@@ -336,61 +340,62 @@ def open_reference_cache(model: str, rows: Rows, directory: str, chunk_gib: floa
 
 
 # ------------------------------------------------------------------ student experts (2-proj clamped ReLU^2)
+#: experts dequantized by one kernel launch
+EXPERT_STACK = 32
+
+
 class ML5LocalExpertsFn(torch.autograd.Function):
-    """Expert-parallel local experts for NemoChonk: 2 projections (`up_proj`, `down_proj`) with clamped ReLU^2."""
+    """Expert-parallel local experts for NemoChonk: 2 projections (`up_proj`, `down_proj`) with clamped ReLU^2.
+
+    ``xs`` holds the rows sorted by expert, ``li`` the local experts and ``counts`` their rows. The weights of
+    `EXPERT_STACK` experts are dequantized together, their activation runs at once, and their scales' gradient comes
+    from one kernel, so a layer launches a few kernels per stack and one matrix product per expert and projection.
+    """
 
     @staticmethod
     def forward(ctx, xs, anchor, mod, li, counts):
-        from auto_round.algorithms.quantization.block_ap import kernels as K
-
-        clamp_scale = mod.clamp_scale
         out = xs.new_empty(xs.shape)
-        s0 = 0
-        for l, c in zip(li, counts):
-            wu, wd = mod.weights(K, l, xs.dtype)
-            x = xs[s0 : s0 + c]
-            u = F.linear(x, wu)
-            clamped = (clamp_scale * torch.tanh(u.float() / clamp_scale)).to(xs.dtype)
-            a = torch.relu(clamped).square()
-            out[s0 : s0 + c] = F.linear(a, wd)
-            s0 += c
-        ctx.save_for_backward(xs)
+        us = xs.new_empty(xs.shape[0], mod.inter)
+        for a, experts, sizes, lo, hi in mod.stacks(li, counts):
+            wu = mod.stack_weights(0, a, xs.dtype)
+            for l, x, u in zip(experts, xs[lo:hi].split(sizes), us[lo:hi].split(sizes)):
+                torch.mm(x, wu[l].t(), out=u)
+            del wu
+            mid = clamped_relu2(us[lo:hi], mod.clamp_scale).to(xs.dtype)
+            wd = mod.stack_weights(1, a, xs.dtype)
+            for l, m, y in zip(experts, mid.split(sizes), out[lo:hi].split(sizes)):
+                torch.mm(m, wd[l].t(), out=y)
+            del wd
+        ctx.save_for_backward(xs, us)
         ctx.mod, ctx.li, ctx.counts = mod, li, counts
         return out
 
     @staticmethod
     def backward(ctx, gy):
-        from auto_round.algorithms.quantization.block_ap import kernels as K
-
-        (xs,) = ctx.saved_tensors
+        xs, us = ctx.saved_tensors
         mod = ctx.mod
-        clamp_scale = mod.clamp_scale
         gy = gy.to(xs.dtype)
         gx = torch.empty_like(xs)
-        I, H = mod.inter, mod.hidden
-        S, G, P = mod.s_slot, mod.grad[mod.cur_layer], mod.packed
-        cb, gs = mod.cbits, mod.gs
-        s0 = 0
-        for l, c in zip(ctx.li, ctx.counts):
-            wu, wd = mod.weights(K, l, xs.dtype)
-            x, go = xs[s0 : s0 + c], gy[s0 : s0 + c]
-            u = F.linear(x, wu)
-            uf = u.float()
-            t = torch.tanh(uf / clamp_scale)
-            clamped_f = clamp_scale * t
-            a = torch.relu(clamped_f.to(xs.dtype)).square()
-            ga = (go @ wd).float()
-            gwd = go.t() @ a
-            G[l, 1] += (
-                K.dq_backward(gwd, P[l, 1].view(H, I * cb // 8), mod.z_d, cb, gs, I) * S[l, 1].view(H, -1)
-            ).view(-1)
-            # d/du [relu(scale * tanh(u/scale))^2] = 2 * clamped * (1 - tanh^2) for u > 0
-            gu = torch.where(uf > 0.0, ga * 2.0 * clamped_f * (1.0 - t * t), torch.zeros_like(ga)).to(xs.dtype)
-            gx[s0 : s0 + c] = gu @ wu
-            G[l, 0] += (
-                K.dq_backward(gu.t() @ x, P[l, 0].view(I, H * cb // 8), mod.z_u, cb, gs, H) * S[l, 0].view(I, -1)
-            ).view(-1)
-            s0 += c
+        for a, experts, sizes, lo, hi in mod.stacks(ctx.li, ctx.counts):
+            with torch.enable_grad():
+                u = us[lo:hi].detach().requires_grad_(True)
+                mid = clamped_relu2(u, mod.clamp_scale).to(xs.dtype)
+            gmid = torch.empty_like(mid)
+            w = mod.stack_weights(1, a, xs.dtype)
+            gw = torch.zeros(w.shape, dtype=torch.float32, device=w.device)
+            for l, g, m, o in zip(experts, gy[lo:hi].split(sizes), mid.detach().split(sizes), gmid.split(sizes)):
+                torch.mm(g, w[l], out=o)
+                torch.mm(g.t(), m, out_dtype=torch.float32, out=gw[l])
+            mod.add_scale_grad(1, a, gw)
+            del w, gw
+            (gu,) = torch.autograd.grad(mid, u, gmid)
+            w = mod.stack_weights(0, a, xs.dtype)
+            gw = torch.zeros(w.shape, dtype=torch.float32, device=w.device)
+            for l, g, x, o in zip(experts, gu.split(sizes), xs[lo:hi].split(sizes), gx[lo:hi].split(sizes)):
+                torch.mm(g, w[l], out=o)
+                torch.mm(g.t(), x, out_dtype=torch.float32, out=gw[l])
+            mod.add_scale_grad(0, a, gw)
+            del w, gw
         return gx, None, None, None, None
 
 
@@ -416,24 +421,52 @@ class ML5EPQuantExperts(nn.Module):
         self.num_experts, self.hidden, self.inter, self.n_own = num_experts, hidden, inter, n_own
         self.clamp_scale = float(clamp_scale)
         self.store = store
-        self.packed = None  # [n_own, 2, I*H*cbits/8]
-        self.s_slot = None  # [n_own, 2, I*H/gs]
+        self.packed = None  # [2, n_own, I*H*cbits/8]
+        self.s_slot = None  # [2, n_own, I*H/gs]
         self.cur_layer = layer_idx
-        self.z_u = zoff_for((inter, hidden // self.gs), 2 ** (self.bits - 1))
-        self.z_d = zoff_for((hidden, inter // self.gs), 2 ** (self.bits - 1))
+        self.shape = ((inter, hidden), (hidden, inter))  # of up_proj and down_proj
+        n = min(EXPERT_STACK, n_own)
+        self.zoff = [zoff_for((n * o, i // self.gs), 2 ** (self.bits - 1)) for o, i in self.shape]
         self.anchor = torch.zeros((), device=DEV, requires_grad=True)
 
     @property
     def grad(self):
         return self.store.e_grad
 
-    def weights(self, K, l, dtype):
-        I, H = self.inter, self.hidden
-        P, S = self.packed, self.s_slot
-        cb, gs = self.cbits, self.gs
-        wu = K.dq_forward(P[l, 0].view(I, H * cb // 8), self.z_u, S[l, 0].view(I, -1), cb, gs, H, out_dtype=dtype)
-        wd = K.dq_forward(P[l, 1].view(H, I * cb // 8), self.z_d, S[l, 1].view(H, -1), cb, gs, I, out_dtype=dtype)
-        return wu, wd
+    @staticmethod
+    def stacks(li, counts):
+        """(first expert of the stack, its experts with rows as positions in it, their row counts, rows lo..hi)."""
+        out, lo = [], 0
+        for l, c in zip(li, counts):
+            a = l // EXPERT_STACK * EXPERT_STACK
+            if not out or out[-1][0] != a:
+                out.append([a, [], [], lo, lo])
+            out[-1][1].append(l - a)
+            out[-1][2].append(c)
+            lo += c
+            out[-1][4] = lo
+        return out
+
+    def _stack(self, p, a):
+        n = min(EXPERT_STACK, self.n_own - a)
+        o, i = self.shape[p]
+        return n, o, i, self.packed[p, a : a + n].view(n * o, i * self.cbits // 8), self.zoff[p][: n * o]
+
+    def stack_weights(self, p, a, dtype):
+        """[n, out, in]: projection ``p`` of the experts a .. a + n - 1."""
+        from auto_round.algorithms.quantization.block_ap import kernels as K
+
+        n, o, i, packed, zoff = self._stack(p, a)
+        s = self.s_slot[p, a : a + n].view(n * o, -1)
+        return K.dq_forward(packed, zoff, s, self.cbits, self.gs, i, out_dtype=dtype).view(n, o, i)
+
+    def add_scale_grad(self, p, a, gw):
+        """Adds the gradient with respect to log|s| that the weight gradient ``gw`` of a stack gives."""
+        from auto_round.algorithms.quantization.block_ap import kernels as K
+
+        n, o, i, packed, zoff = self._stack(p, a)
+        g = K.dq_backward(gw.view(n * o, i), packed, zoff, self.cbits, self.gs, i)
+        self.grad[self.cur_layer][p, a : a + n].addcmul_(g.view(n, -1), self.s_slot[p, a : a + n])
 
     def _local(self, x, eid):
         if x.shape[0] == 0:
@@ -465,7 +498,7 @@ class ML5EPQuantExperts(nn.Module):
         counts = torch.stack([send_counts, recv_counts]).tolist()
         send_splits, recv_splits = counts[0], counts[1]
         n_recv = sum(recv_splits)
-        x_send = hs.unsqueeze(1).expand(num_tokens, top_k, shape[-1]).reshape(-1, shape[-1]).index_select(0, perm)
+        x_send = hs.index_select(0, torch.div(perm, top_k, rounding_mode="floor"))
         e_send = eid.index_select(0, perm)
         if torch.is_grad_enabled():
             x_recv = _a2a_rows(x_send, n_recv, recv_splits, send_splits, None)
@@ -522,6 +555,55 @@ def _head_and_embed(W: ML5Weights, Wb: ML5Weights, largs: dict, K) -> dict[str, 
         shape = W.get_raw(n + ".weight_shape").tolist()
         out[n] = dequantize_frozen(K, W.get_raw(n + ".weight_packed"), W.get_raw(n + ".weight_scale"), bits, gs, shape)
     return out
+
+
+class HostStash:
+    """The inputs of the layers of one forward, kept in page-locked host memory until the backward asks for them.
+    The copies run on a stream of their own; :meth:`pop` starts the one of the layer below."""
+
+    def __init__(self):
+        self.buf, self.stream = None, torch.cuda.Stream(DEV)
+        self.shape, self.n, self.back = None, 0, {}
+
+    def clear(self):
+        self.n, self.back = 0, {}
+
+    def _slot(self, i):
+        size = math.prod(self.shape)
+        return self.buf[i * size : (i + 1) * size].view(self.shape)
+
+    def reserve(self, shape, layers: int):
+        """Room for ``layers`` tensors of ``shape`` (BF16)."""
+        self.clear()
+        self.shape, need = tuple(shape), math.prod(shape) * layers
+        if self.buf is None or self.buf.numel() < need:
+            self.stream.synchronize()
+            self.buf = None  # unlocks and frees the smaller one
+            self.buf = torch.empty(need, dtype=BF16)
+            if not host_register(self.buf, until_freed=True):
+                log(f"stash: {need * 2 / 2**30:.1f} GiB of host memory NOT pinned")
+
+    def append(self, h: torch.Tensor):
+        self.stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(self.stream):
+            self._slot(self.n).copy_(h, non_blocking=True)
+        h.record_stream(self.stream)
+        self.n += 1
+
+    def _fetch(self, i):
+        if i >= 0 and i not in self.back:
+            with torch.cuda.stream(self.stream):
+                x = self._slot(i).to(DEV, non_blocking=True)
+            self.back[i] = (x, self.stream.record_event())
+
+    def pop(self) -> torch.Tensor:
+        self.n -= 1
+        self._fetch(self.n)
+        self._fetch(self.n - 1)
+        x, ready = self.back.pop(self.n)
+        torch.cuda.current_stream().wait_event(ready)
+        x.record_stream(torch.cuda.current_stream())
+        return x
 
 
 class ML5Student:
@@ -667,8 +749,8 @@ class ML5Student:
             bits, gs, cb = self.e_scheme[i]
             GN = self.e_gn[i]
             base_off = self.layer_off[i] + self.layer_bytes[i] - self.e_bytes[i]
-            hv = self.host[base_off : base_off + self.e_bytes[i]].view(n_own, 2, -1)
-            sc = torch.empty((n_own, 2, GN), dtype=torch.float32, device=DEV)
+            hv = self.host[base_off : base_off + self.e_bytes[i]].view(2, n_own, -1)
+            sc = torch.empty((2, n_own, GN), dtype=torch.float32, device=DEV)
             for li, e in enumerate(self.own):
                 for p, proj in enumerate(("up_proj", "down_proj")):
                     n = f"{PFX}layers.{i}.mlp.experts.{e}.{proj}"
@@ -697,8 +779,8 @@ class ML5Student:
                         if not torch.equal(ref, got):
                             raise RuntimeError(f"{n}: dequantization mismatch")
                         e_checked.add((bits, gs, p))
-                    hv[li, p].copy_(codes.reshape(-1))
-                    sc[li, p] = s_raw.to(DEV).float().reshape(-1)
+                    hv[p, li].copy_(codes.reshape(-1))
+                    sc[p, li] = s_raw.to(DEV).float().reshape(-1)
             if not bool((sc != 0).all()):
                 raise ValueError(f"layer {i}: zero expert scale")
             self.e_sign.append(torch.where(sc < 0, -1, 1).to(torch.int8) if bool((sc < 0).any()) else None)
@@ -708,7 +790,7 @@ class ML5Student:
             if i % 8 == 7:
                 log(f"student: experts up to layer {i} loaded ({time.time() - t0:.0f}s)")
 
-        self.registered = host_register(self.host)
+        self.registered = host_register(self.host, until_freed=True)
         log(f"student: host store {'pinned' if self.registered else 'NOT pinned'}")
 
         # 3) Embeddings, readout, final norm, lm_head
@@ -767,9 +849,9 @@ class ML5Student:
         if self.is_moe[i]:
             ex = self.layers[i].mlp.experts
             eo = self.layer_bytes[i] - self.e_bytes[i]
-            ex.packed = slot[eo : eo + self.e_bytes[i]].view(self.n_own, 2, -1)
+            ex.packed = slot[eo : eo + self.e_bytes[i]].view(2, self.n_own, -1)
             with torch.no_grad():
-                s = self.s_slots[k][: self.n_own * 2 * self.e_gn[i]].view(self.n_own, 2, -1)
+                s = self.s_slots[k][: self.n_own * 2 * self.e_gn[i]].view(2, self.n_own, -1)
                 torch.exp(self.e_theta[i], out=s)
                 if self.e_sign[i] is not None:
                     s.mul_(self.e_sign[i])
@@ -787,7 +869,8 @@ class ML5Student:
         h = F.embedding(ids.cpu(), self.embed).to(DEV, non_blocking=True)
         return h.repeat(1, 1, self.cfg.num_residual_streams)
 
-    def forward_final(self, ids: torch.Tensor, stash=None) -> torch.Tensor:
+    def forward_final(self, ids: torch.Tensor, stash=None, row_lengths: list[int] | None = None) -> torch.Tensor:
+        """``row_lengths``: ``ids`` [1, L] holds several rows end to end (see MistralLarge5DecoderLayer)."""
         h = self.embed_ids(ids)
         with torch.no_grad():
             for i in range(self.L):
@@ -795,60 +878,98 @@ class ML5Student:
                 layer = self.use(i)
                 if stash is not None:
                     stash.append(h)
-                h = layer(h)
+                h = layer(h, row_lengths=row_lengths)
                 self.release(i)
         return h
 
-    def backward_layers(self, stash, g):
+    def backward_layers(self, stash, g, row_lengths: list[int] | None = None):
         for i in reversed(range(self.L)):
             self.prefetch(i - 1)
             layer = self.use(i)
-            x = stash[i]
+            x = stash.pop()
             if i > 0:
                 x.requires_grad_(True)
             with torch.enable_grad():
-                out = layer(x)
+                out = layer(x, row_lengths=row_lengths)
             torch.autograd.backward(out, g)
             g = x.grad if i > 0 else None
-            stash[i] = None
             del out, x
             self.release(i)
 
 
 class ML5Scorer:
-    def __init__(self, student: ML5Student, teacher_model: str, chunk: int):
+    def __init__(self, student: ML5Student, teacher_model: str, chunk: int, stash_on_host: bool = False):
         self.student, self.chunk = student, chunk
+        self.host_stash = HostStash() if stash_on_host else None
         Wb = ML5Weights(teacher_model, student.cfg)
         self.w_t = Wb.get_model_tensor("lm_head.weight", DEV, BF16)
         del Wb
 
-    def row_kl(self, rows: Rows, cache: TeacherCache, r: int, loss_positions: str, grad: bool, scale: float = 1.0):
+    def rows_kl(
+        self, rows: Rows, cache: TeacherCache, rs: list[int], loss_positions: str, grad: bool, scale: float = 1.0
+    ) -> list[float]:
+        """The KL of each row of ``rs``, run end to end in one forward. ``grad``: also the backward of
+        ``scale`` x their sum. Every rank must call this the same number of times (expert parallel)."""
         st = self.student
-        ids = rows.row(r).to(DEV)
-        a, b = span(rows, r, loss_positions)
-        h_t = cache.view(r)[a:b].to(DEV, non_blocking=True)
+        lens = [int(rows.lengths[r]) for r in rs]
+        ids = torch.cat([rows.row(r) for r in rs], dim=1).to(DEV)
+        spans, o = [], 0
+        for r, n in zip(rs, lens):
+            a, b = span(rows, r, loss_positions)
+            spans.append((o + a, o + b, cache.view(r)[a:b]))
+            o += n
+
+        def kls(f):
+            for a, b, h_t in spans:
+                yield ChunkedKL2.apply(f[a:b], h_t.to(DEV, non_blocking=True), st.head, self.w_t, self.chunk)
+
         if not grad:
             ML5IndexerReplay.mode = None
-            h = st.forward_final(ids)
+            h = st.forward_final(ids, row_lengths=lens)
             with torch.no_grad():
-                f = st.norm(st.readout.read(h))[0][a:b]
-                return float(ChunkedKL2.apply(f, h_t, st.head, self.w_t, self.chunk))
+                return torch.stack(list(kls(st.norm(st.readout.read(h))[0]))).tolist()
         stash = []
+        if self.host_stash is not None:
+            stash = self.host_stash
+            stash.reserve((1, sum(lens), st.cfg.hidden_size * st.cfg.num_residual_streams), st.L)
         ML5IndexerReplay.cache.clear()
         ML5IndexerReplay.mode = "record"
-        h = st.forward_final(ids, stash)
+        h = st.forward_final(ids, stash, row_lengths=lens)
         x = h.detach().requires_grad_(True)
         with torch.enable_grad():
-            f = st.norm(st.readout.read(x))[0][a:b]
-            loss = ChunkedKL2.apply(f, h_t, st.head, self.w_t, self.chunk)
-            (loss * scale).backward()
+            losses = torch.stack(list(kls(st.norm(st.readout.read(x))[0])))
+            (losses.sum() * scale).backward()
         g = x.grad
-        del x, f, h
+        del x, h
         ML5IndexerReplay.mode = "replay"
-        st.backward_layers(stash, g)
+        st.backward_layers(stash, g, row_lengths=lens)
         ML5IndexerReplay.mode = None
         ML5IndexerReplay.cache.clear()
-        return float(loss.detach())
+        return losses.detach().tolist()
+
+
+def share_rows(rs: list[int], lengths, world: int, cap: int) -> list[list[list[int]]]:
+    """The rows ``rs`` in forwards of at most ``cap`` tokens (a longer row runs alone), for ``world`` ranks:
+    ``out[f][rank]`` are the rows of forward ``f`` on a rank, never none.
+
+    The ranks wait for each other in every MoE layer, so a forward takes as long as its fullest rank: the rows go,
+    longest first, to the emptiest of as few packs as hold them, and packs of about the same size run together.
+    ``cap`` 0: one row per forward, in the order of their lengths."""
+    rs = sorted(rs, key=lambda r: -int(lengths[r]))
+    if len(rs) % world:
+        raise ValueError(f"{len(rs)} rows do not split over {world} ranks")
+    packs = [[r] for r in rs]
+    if cap > 0:
+        for n in range(world, len(rs), world):
+            tokens, tried = [0] * n, [[] for _ in range(n)]
+            for r in rs:
+                k = tokens.index(min(tokens))
+                tried[k].append(r)
+                tokens[k] += int(lengths[r])
+            if all(t <= cap or len(p) == 1 for t, p in zip(tokens, tried)):
+                packs = sorted(tried, key=lambda p: -sum(int(lengths[r]) for r in p))
+                break
+    return [packs[f : f + world] for f in range(0, len(packs), world)]
 
 
 # ------------------------------------------------------------------ evaluation
@@ -859,6 +980,7 @@ def evaluate_kld_ml5(
     limit: int | None = None,
     cache_dir: str | None = None,
     chunk: int = 256,
+    micro_tokens: int = 0,
 ) -> dict:
     from auto_round.eval.kld import KLDAccumulator
 
@@ -890,9 +1012,11 @@ def evaluate_kld_ml5(
         n = min(limit, R.n) if limit else R.n
         loss_positions = "response" if R.prompt_lens is not None else "all"
         t0 = time.time()
-        mine = list(range(n))[RANK::WORLD]
-        vals = {r: scorer.row_kl(R, cache, r, loss_positions, grad=False) for r in mine}
-        npos = {r: span(R, r, loss_positions)[1] - span(R, r, loss_positions)[0] for r in mine}
+        vals = {}
+        for packs in share_rows(list(range(n)), R.lengths, WORLD, micro_tokens):
+            mine = packs[RANK]
+            vals.update(zip(mine, scorer.rows_kl(R, cache, mine, loss_positions, grad=False)))
+        npos = {r: span(R, r, loss_positions)[1] - span(R, r, loss_positions)[0] for r in vals}
         parts = [None] * WORLD
         if WORLD > 1:
             dist.all_gather_object(parts, (vals, npos))
@@ -982,7 +1106,7 @@ def dump_scales(student: ML5Student, directory: Path) -> None:
                 for p, proj in enumerate(("up_proj", "down_proj")):
                     shp = (student.I, -1) if p == 0 else (student.H_lat, -1)
                     name = student.scale_name[f"{PFX}layers.{i}.mlp.experts.{e}.{proj}"]
-                    mine[name] = s[li, p].view(shp).contiguous()
+                    mine[name] = s[p, li].view(shp).clone()
         if RANK == 0:
             for q in student.dense_params():
                 mine[student.scale_name[q.name]] = q.scale().detach().to(q.scale_dtype).cpu().contiguous()
@@ -1035,12 +1159,13 @@ def train_scales_ml5(cfg, ckpt: str, output_dir: str | None = None) -> dict | No
     if cfg.max_steps:
         total_steps = min(total_steps, cfg.max_steps)
     log(
-        f"train {len(train)} rows, val {len(val)}, accum {cfg.accum} ({cfg.accum // WORLD} micro), "
+        f"train {len(train)} rows, val {len(val)}, accum {cfg.accum}, "
+        f"rows joined up to {cfg.micro_tokens} tokens per forward, "
         f"{steps_per_epoch} steps/epoch, total {total_steps}"
     )
 
     student = ML5Student(ckpt, cfg.teacher_model, mcfg)
-    scorer = ML5Scorer(student, cfg.teacher_model, cfg.kl_chunk)
+    scorer = ML5Scorer(student, cfg.teacher_model, cfg.kl_chunk, cfg.stash_on_host)
     from auto_round.algorithms.quantization.e2e_qp.policy import lr_groups
 
     plan = policy["lr_plan"]
@@ -1061,12 +1186,11 @@ def train_scales_ml5(cfg, ckpt: str, output_dir: str | None = None) -> dict | No
         f"kept step {select} ({policy['select']['source']}); cuda {torch.cuda.memory_allocated() / 2**30:.1f} GiB"
     )
 
-    def row_kl(r, grad, scale=1.0):
-        return scorer.row_kl(rows, cache, r, cfg.loss_positions, grad, scale)
+    def rows_kl(rs, grad, scale=1.0):
+        return scorer.rows_kl(rows, cache, rs, cfg.loss_positions, grad, scale)
 
     def held_out():
-        mine = val[RANK::WORLD]
-        vals = [row_kl(r, grad=False) for r in mine]
+        vals = [v for packs in share_rows(val, rows.lengths, WORLD, cfg.micro_tokens) for v in rows_kl(packs[RANK], False)]
         t = torch.tensor([sum(vals), float(len(vals))], device=DEV, dtype=torch.float64)
         if WORLD > 1:
             dist.all_reduce(t)
@@ -1091,11 +1215,9 @@ def train_scales_ml5(cfg, ckpt: str, output_dir: str | None = None) -> dict | No
             order = train[:]
             ep_rng.shuffle(order)
         batch, order = order[: cfg.accum], order[cfg.accum :]
-        batch = sorted(batch, key=lambda r: -int(rows.lengths[r]))
         loss_sum = 0.0
-        for m in range(cfg.accum // WORLD):
-            r = batch[m * WORLD + RANK]
-            loss_sum += row_kl(r, grad=True, scale=1.0 / len(batch))
+        for packs in share_rows(batch, rows.lengths, WORLD, cfg.micro_tokens):
+            loss_sum += sum(rows_kl(packs[RANK], grad=True, scale=1.0 / len(batch)))
         grads = [p.grad if p.grad is not None else torch.zeros_like(p) for p in dense_thetas]
         flat = torch.cat([g.reshape(-1) for g in grads] + [torch.tensor([loss_sum], device=DEV)])
         if WORLD > 1:
@@ -1198,6 +1320,8 @@ def train_scales_ml5(cfg, ckpt: str, output_dir: str | None = None) -> dict | No
             "epochs": cfg.epochs,
             "steps": total_steps,
             "steps_per_epoch": steps_per_epoch,
+            "micro_tokens": cfg.micro_tokens,
+            "stash_on_host": cfg.stash_on_host,
             "clip_grad": cfg.clip_grad,
             "min_lr_factor": cfg.min_lr_factor,
             "seed": cfg.seed,

@@ -151,7 +151,8 @@ The reference model runs first and keeps the hidden states that its head reads. 
 replaces it, so the two models are never in memory together. `--kld_cache DIR` keeps the reference states for
 later runs. For each dataset the report gives the mean KL per token and per row, quantiles, top-1 agreement and
 the NLL of both models. Use `--device_map` to put a large dense model on several GPUs. Qwen4-MoE and Mistral 5
-run under `torchrun` and need `--kld_cache`.
+run under `torchrun` and need `--kld_cache`. For Mistral 5, `--kld_micro_tokens N` joins rows into forwards of up
+to N tokens per GPU, which is faster on short rows.
 
 ## Speed and interrupted runs of stage 1
 
@@ -161,6 +162,11 @@ run under `torchrun` and need `--kld_cache`.
 * `--bap_tuned_blocks DIR` takes over the finished blocks of an interrupted run of the same settings. `DIR` holds
   the shards that run wrote. A block with all its tensors there is read back and not trained. Symmetric
   quantization only.
+
+## Speed of stage 2 on Mistral 5
+
+* `refine --micro_tokens N` joins the rows of an update into forward passes of up to N tokens per rank, and gives
+  the ranks about the same number of tokens. The loss is still the mean over the rows. A longer row runs alone.
 
 ## Memory
 
@@ -174,6 +180,8 @@ with an out-of-memory error.
   N GiB of the pools of each process in host memory and the rest in the files. `AR_DISK_STREAM_MODEL=1` reads
   the blocks from the checkpoint one at a time.
 * Stage 2: `--teacher`, `--teacher_cache`, `--student_from_ct`, `--embed_on_host` and `--ckpt_layers`.
+  For Mistral 5, `--stash_on_host` keeps the inputs of the layers, which the backward recomputes from, in
+  page-locked host memory (5.6 GiB per rank for 40 layers, 8192 tokens and a width of 9216).
 
 ## Environment variables
 

@@ -109,7 +109,6 @@ def test_kld_matches_the_plain_model_under_both_spellings(checkpoints, tmp_path)
 
 def test_expert_gradients_match_autograd():
     """ML5LocalExpertsFn's manual backward: inputs and per-group scales, against the same computation in autograd."""
-    from auto_round.algorithms.quantization.block_ap import kernels as K
     from auto_round.algorithms.quantization.e2e_qp import mistral_large5 as Q
     from auto_round.modeling.mistral_large5 import clamped_relu2
 
@@ -120,13 +119,13 @@ def test_expert_gradients_match_autograd():
     scales = 0.02 + 0.01 * torch.rand(3, 2, inter * hidden // gs, device="cuda", generator=gen)
 
     class Store:
-        e_grad = [torch.zeros_like(scales)]
+        e_grad = [torch.zeros_like(scales).transpose(0, 1).contiguous()]
 
     mod = Q.ML5EPQuantExperts(0, 3, hidden, inter, 16.0, 3, Store, bits, gs)
     nibbles = codes.view(3, 2, -1, 2).to(torch.uint8)
-    mod.packed, mod.s_slot = nibbles[..., 0] | nibbles[..., 1] << 4, scales
+    # the module keeps the projection first
+    mod.packed, mod.s_slot = (t.transpose(0, 1).contiguous() for t in (nibbles[..., 0] | nibbles[..., 1] << 4, scales))
     shape = {0: (inter, hidden), 1: (hidden, inter)}
-    got = mod.weights(K, 1, torch.float32)
     theta = scales.log().requires_grad_(True)
 
     def weight(expert, p):
@@ -135,7 +134,7 @@ def test_expert_gradients_match_autograd():
         return (codes[expert, p].view(rows, cols) - 2 ** (bits - 1)) * s
 
     for p in (0, 1):
-        torch.testing.assert_close(got[p], weight(1, p).detach())
+        torch.testing.assert_close(mod.stack_weights(p, 0, torch.float32)[1], weight(1, p).detach())
 
     x = (3 * torch.randn(sum(counts), hidden, device="cuda", generator=gen)).requires_grad_(True)
     gout = torch.randn(x.shape, device="cuda", generator=gen)
@@ -148,7 +147,8 @@ def test_expert_gradients_match_autograd():
     want.backward(gout)
     torch.testing.assert_close(out, want, rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(x.grad, x2.grad, rtol=1e-3, atol=1e-4 * float(x2.grad.abs().max()))
-    torch.testing.assert_close(Store.e_grad[0], theta.grad, rtol=1e-3, atol=1e-4 * float(theta.grad.abs().max()))
+    got = Store.e_grad[0].transpose(0, 1)
+    torch.testing.assert_close(got, theta.grad, rtol=1e-3, atol=1e-4 * float(theta.grad.abs().max()))
 
 
 def test_refine_lowers_the_kl_and_keeps_the_names(checkpoints, tmp_path):
@@ -201,3 +201,56 @@ def test_refine_lowers_the_kl_and_keeps_the_names(checkpoints, tmp_path):
             assert all(torch.equal(f.get_tensor(k), g.get_tensor(k)) for k in f.keys())
     assert (tmp_path / "new" / "params.json").read_bytes() == (d / "new" / "params.json").read_bytes()
     assert (tmp_path / "new" / "config.json").read_bytes() == (d / "new" / "config.json").read_bytes()
+
+
+def test_share_rows_fills_the_ranks_evenly():
+    from auto_round.algorithms.quantization.e2e_qp.mistral_large5 import share_rows
+
+    lengths = np.array([8192, 300, 900, 4000, 2500, 700, 1500, 9000, 200])
+    rows = list(range(9))
+    single = share_rows(rows, lengths, 3, 0)
+    assert [[lengths[p[0]] for p in f] for f in single] == [[9000, 8192, 4000], [2500, 1500, 900], [700, 300, 200]]
+    for cap in (1000, 5000, 8192, 100000):
+        forwards = share_rows(rows, lengths, 3, cap)
+        assert sorted(r for f in forwards for p in f for r in p) == rows
+        assert all(len(f) == 3 and all(f) for f in forwards)
+        assert all(len(p) == 1 or lengths[p].sum() <= cap for f in forwards for p in f)
+    assert len(share_rows(rows, lengths, 3, 100000)) == 1
+    with pytest.raises(ValueError, match="do not split"):
+        share_rows(rows[:8], lengths, 3, 0)
+
+
+def test_joined_rows_give_the_values_and_gradients_of_single_rows(checkpoints, tmp_path):
+    """Rows on both sides of index_topk, so that one joined forward selects per row, records and replays it."""
+    from auto_round.algorithms.quantization.e2e_qp import mistral_large5 as Q
+
+    d, cfg = checkpoints, tiny_config()
+    lengths = [30, 21, 12, 5]
+    rows = Q.Rows(write_rows(tmp_path / "rows.npz", lengths))
+    Q.init_dist()
+    Q.ML5IndexerReplay.install()
+    cache = Q.open_reference_cache(str(d / "src"), rows, str(tmp_path / "cache"))
+    student = Q.ML5Student(str(d / "new"), str(d / "src"), cfg)
+    scorer = Q.ML5Scorer(student, str(d / "src"), 16)
+
+    def run(packs):
+        for q in student.dense_params():
+            q.theta.grad = None
+        for g in student.e_grad:
+            if g is not None:
+                g.zero_()
+        kls = [kl for p in packs for kl in scorer.rows_kl(rows, cache, p, "response", grad=True, scale=0.25)]
+        grads = [q.theta.grad.flatten() for q in student.dense_params()]
+        return kls, torch.cat(grads), torch.cat([g.flatten() for g in student.e_grad if g is not None])
+
+    single, joined = run([[0], [1], [2], [3]]), run([[0, 1, 2, 3]])
+    scorer.host_stash = Q.HostStash()
+    for packs in ([[0], [1], [2], [3]], [[0, 1, 2, 3]]):  # the buffer grows from one to the next
+        want = single if len(packs) == 4 else joined
+        got = run(packs)
+        assert got[0] == want[0] and all(torch.equal(a, b) for a, b in zip(got[1:], want[1:]))
+    assert joined[0] == pytest.approx(single[0], rel=0.03)
+    assert joined[0] == pytest.approx(scorer.rows_kl(rows, cache, [0, 1, 2, 3], "response", grad=False), rel=1e-3)
+    for got, want in zip(joined[1:], single[1:]):
+        assert float(want.norm()) > 0
+        assert float((got - want).norm() / want.norm()) < 0.1

@@ -46,6 +46,7 @@ import random
 import shutil
 import time
 import types
+import weakref
 from pathlib import Path
 
 import numpy as np
@@ -95,9 +96,16 @@ def barrier():
         dist.barrier()
 
 
-def host_register(t: torch.Tensor) -> bool:
-    err = torch.cuda.cudart().cudaHostRegister(t.data_ptr(), t.numel() * t.element_size(), 0)
-    return (err.value if hasattr(err, "value") else int(err)) == 0
+def host_register(t: torch.Tensor, until_freed: bool = False) -> bool:
+    """Page-locks ``t``'s memory. ``until_freed``: and unlocks it when ``t`` goes; otherwise the caller does. A freed
+    range that stays registered makes a later registration at the same address fail."""
+    cudart = torch.cuda.cudart()
+    err = cudart.cudaHostRegister(t.data_ptr(), t.numel() * t.element_size(), 0)
+    if (err.value if hasattr(err, "value") else int(err)) != 0:
+        return False
+    if until_freed:
+        weakref.finalize(t, cudart.cudaHostUnregister, t.data_ptr()).atexit = False
+    return True
 
 
 # ------------------------------------------------------------------ files
@@ -897,7 +905,7 @@ class Student:
             if i % 8 == 7:
                 log(f"student: experts of layer {i} read ({time.time() - t0:.0f} s)")
         self.e_scale_dtype = W.get(f"{PFX}layers.0.mlp.experts.0.gate_proj.weight_scale").dtype
-        self.registered = host_register(self.host)
+        self.registered = host_register(self.host, until_freed=True)
         log(f"student: host store {'pinned' if self.registered else 'NOT pinned'}")
         # 3) outside the layers: the embedding (looked up on the host, frozen), the mixer (trained), lm_head (frozen)
         deq = head_and_embed(W, largs, K)

@@ -492,8 +492,10 @@ def evaluate_kld(
     cache_dir: str | None = None,
     chunk: int = 256,
     logits_dtype: str = "fp32",
+    micro_tokens: int = 0,
 ) -> dict:
-    """{label: summary} of a quantized checkpoint against its reference model (see the module doc)."""
+    """{label: summary} of a quantized checkpoint against its reference model (see the module doc).
+    ``micro_tokens``: Mistral 5: rows joined into forwards of up to this many tokens (0: one row each)."""
     ckpt = resolve_checkpoint(model)
     if model_type(ref_model) == "qwen4_moe":
         from auto_round.algorithms.quantization.e2e_qp.qwen4_moe import evaluate_kld_qwen4
@@ -502,7 +504,9 @@ def evaluate_kld(
     if model_type(ref_model) == "mistral_large5":
         from auto_round.algorithms.quantization.e2e_qp.mistral_large5 import evaluate_kld_ml5
 
-        return evaluate_kld_ml5(ckpt, ref_model, datasets, limit=limit, cache_dir=cache_dir, chunk=chunk)
+        return evaluate_kld_ml5(
+            ckpt, ref_model, datasets, limit=limit, cache_dir=cache_dir, chunk=chunk, micro_tokens=micro_tokens
+        )
     seqs = {label: load_sequences(path, limit) for label, path in datasets.items()}
     ref = load_model(ref_model, parse_device_map(device_map))
     hidden = int(ref.lm_head.weight.shape[1])
@@ -545,7 +549,13 @@ def run_kld_eval(args) -> dict:
     limit = int(args.limit) if args.limit else None
     datasets = parse_datasets(args.kld_dataset)
     results = evaluate_kld(
-        args.model, args.ref_model, datasets, args.device_map, limit, cache_dir=getattr(args, "kld_cache", None)
+        args.model,
+        args.ref_model,
+        datasets,
+        args.device_map,
+        limit,
+        cache_dir=getattr(args, "kld_cache", None),
+        micro_tokens=getattr(args, "kld_micro_tokens", 0),
     )
     if int(os.environ.get("RANK", "0")) != 0:
         return results
