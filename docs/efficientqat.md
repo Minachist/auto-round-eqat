@@ -158,7 +158,7 @@ to N tokens per GPU, which is faster on short rows.
 
 * `--bap_micro_tokens N` joins the rows of a step along the tokens, up to N tokens per forward pass. The loss is
   still the mean over the rows. It applies to MoE blocks under torchrun whose decoder layer supports it
-  (`supports_row_lengths`; at present Mistral 5).
+  (`supports_row_lengths`; at present Mistral 5 and Qwen4-MoE).
 * `--bap_tuned_blocks DIR` takes over the finished blocks of an interrupted run of the same settings. `DIR` holds
   the shards that run wrote. A block with all its tensors there is read back and not trained. Symmetric
   quantization only.

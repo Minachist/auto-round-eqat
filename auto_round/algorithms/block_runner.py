@@ -546,7 +546,9 @@ class BlockForwardRunner:
             if c + 1 < len(chunks):
                 staged = stage(c + 1)
             lengths = [inputs[i].shape[1] for i in idx] if joined is not None else None
-            batch_others = self._joined_others(inputs, input_others, torch.tensor(idx, dtype=torch.long), lengths)
+            batch_others = self._joined_others(
+                block, inputs, input_others, torch.tensor(idx, dtype=torch.long), lengths
+            )
             raw_output = self._forward_one_batch(block, x, batch_others, eager=eager)
             if c == 0 and self._get_output_dict(raw_output, block):
                 main.synchronize()
@@ -628,19 +630,25 @@ class BlockForwardRunner:
         """
         if not isinstance(indices, torch.Tensor):
             indices = torch.tensor(indices, dtype=torch.long)
-        batch_others = self._joined_others(inputs, input_others, indices, row_lengths)
+        batch_others = self._joined_others(block, inputs, input_others, indices, row_lengths)
         raw_output = self._forward_one_batch(block, hidden_states, batch_others)
         if self.parallel_execution is not None and self.parallel_execution.is_tp:
             raw_output = self.parallel_execution.replicated(raw_output)
         output = self._normalize_output(raw_output, block)
         return output if cache_device is None else output.to(cache_device)
 
-    def _joined_others(self, inputs, input_others, indices, row_lengths) -> dict:
-        """The kwargs of a forward; for joined samples those of the first one plus ``row_lengths``."""
+    def _joined_others(self, block, inputs, input_others, indices, row_lengths) -> dict:
+        """The kwargs of a forward; for joined samples those of the first one plus ``row_lengths``, and, for a block
+        that declares ``needs_row_kwargs``, those of every sample as ``row_kwargs``."""
         if row_lengths is None:
             return self._select_batch(inputs, input_others, indices, gather_inputs=False)[1]
-        others = dict(self._select_batch(inputs, input_others, indices[:1], gather_inputs=False)[1])
-        others["row_lengths"] = list(row_lengths)
+        every = len(indices) if getattr(block, "needs_row_kwargs", False) else 1
+        rows = [
+            self._select_batch(inputs, input_others, indices[j : j + 1], gather_inputs=False)[1] for j in range(every)
+        ]
+        others = {**rows[0], "row_lengths": list(row_lengths)}
+        if getattr(block, "needs_row_kwargs", False):
+            others["row_kwargs"] = rows
         return others
 
     # ── Input selection ──────────────────────────────────────────────────────

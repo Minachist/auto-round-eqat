@@ -299,3 +299,101 @@ def test_prefetcher_reads_pool_files(dim, tmp_path, monkeypatch):
             assert torch.equal(got, torch.cat([pool[i].to(DEV) for i in idx], dim=dim))
     fetch.close()
     assert not fetch.reads
+
+
+def _tiny_qwen4():
+    from transformers.models.qwen4_moe.configuration_qwen4_moe import Qwen4MoeTextConfig
+
+    return Qwen4MoeTextConfig(
+        vocab_size=128,
+        hidden_size=64,
+        num_hidden_layers=4,
+        layer_types=["linear_attention", "linear_attention", "full_attention", "full_attention"],
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+        moe_intermediate_size=32,
+        shared_expert_intermediate_size=32,
+        num_experts=8,
+        num_experts_per_tok=2,
+        hc_count=2,
+        hc_lowrank=16,
+        indexer_budget=16,
+        indexer_compress_ratio=4,
+        indexer_head_dim=16,
+        indexer_n_heads=2,
+        ple_layer_ids=[2],
+        ple_embed_dim=64,
+        heads_per_ngram=2,
+        ngram_vocab_size_base=100,
+        split_ngram_parts=1,
+        make_ngram_vocab_size_divisible_by=8,
+        eos_token_id=0,
+        rope_parameters={
+            "rope_type": "default",
+            "rope_theta": 10000.0,
+            "partial_rotary_factor": 0.5,
+            "mrope_section": [4, 2, 2],
+            "mrope_interleaved": True,
+        },
+    )
+
+
+def _off(a, b):
+    return float((a - b).norm() / b.norm())
+
+
+def test_joined_qwen4_rows_match_separate_rows():
+    """Every kind of Qwen4-MoE layer, rows on both sides of the indexer's budget, with the kwargs the model passes."""
+    from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeTextModel
+
+    from auto_round.algorithms.block_runner import BlockForwardRunner
+    from auto_round.modeling.qwen4_moe_rows import enable_row_lengths
+
+    torch.manual_seed(0)
+    model = Qwen4MoeTextModel(_tiny_qwen4()).to(DEV).eval()  # fp32: a leak between rows is larger than the rounding
+    lengths = [37, 5, 64, 16]
+    model.layers[0].forward = model.layers[0].forward  # as the calibration leaves the first block
+    captured = [[] for _ in model.layers]
+    hooks = [
+        layer.register_forward_pre_hook(lambda m, a, k, i=i: captured[i].append((a, k)), with_kwargs=True)
+        for i, layer in enumerate(model.layers)
+    ]
+    with torch.no_grad():
+        for n in lengths:
+            ids = torch.randint(1, 128, (1, n), device=DEV)
+            model(input_ids=ids, attention_mask=torch.ones_like(ids), use_cache=False)
+    for hook in hooks:
+        hook.remove()
+    runner = BlockForwardRunner.__new__(BlockForwardRunner)
+    runner.batch_dim, runner.batch_size, runner.device = 0, 1, DEV
+    runner.shared_cache_keys, runner.shared_cache_selector = ("position_embeddings",), None
+    kinds = set()
+    for layer, calls in zip(model.layers, captured):
+        assert enable_row_lengths(layer) and layer.supports_row_lengths
+        kinds.add((layer.layer_type, layer.ple is not None))
+        rows = [(a[0] if a else k["hidden_states"]).detach() for a, k in calls]
+        kwargs = [{n: v for n, v in k.items() if n != "hidden_states"} for _, k in calls]
+        others = {n: [k[n] for k in kwargs] for n in kwargs[0] if kwargs[0][n] is not None}
+        assert "position_embeddings" in others and "ple_input_ids" in others
+        joined = runner._joined_others(layer, rows, others, torch.arange(len(rows)), lengths)
+        x = [torch.cat(rows, dim=1).clone().requires_grad_(True), *(r.clone().requires_grad_(True) for r in rows)]
+        got = layer(x[0], **joined)
+        want = torch.cat([layer(r, **k) for r, k in zip(x[1:], kwargs)], dim=1)
+        assert _off(got, want) < 1e-4
+        weight = torch.randn_like(got)
+        (got * weight).sum().backward()
+        (want * weight).sum().backward()
+        assert _off(x[0].grad, torch.cat([r.grad for r in x[1:]], dim=1)) < 1e-4
+        # a row does not depend on the ones before it
+        other = torch.cat([*(torch.randn_like(r) for r in rows[:-1]), rows[-1]], dim=1)
+        with torch.no_grad():
+            again = layer(other, **runner._joined_others(layer, rows, others, torch.arange(len(rows)), lengths))
+        assert _off(again[:, -lengths[-1] :], got[:, -lengths[-1] :]) < 1e-4
+    layer.forward = lambda *args, **kwargs: None  # a forward that would not know about the rows
+    assert not enable_row_lengths(layer)
+    assert kinds == {("linear_attention", False), ("linear_attention", True), ("indexed_attention", False)}

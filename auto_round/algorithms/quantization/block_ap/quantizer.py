@@ -505,9 +505,11 @@ class BlockAPQuantizer(SignRoundQuantizer):
 
     def _joins_rows(self, block, pool) -> bool:
         """Whether this block's forwards take several rows joined along the tokens (``micro_tokens``)."""
+        from auto_round.modeling.qwen4_moe_rows import enable_row_lengths
+
         return (
             self._block_ap_config.micro_tokens is not None
-            and getattr(block, "supports_row_lengths", False)
+            and enable_row_lengths(block)
             and isinstance(pool, list)
             and bool(pool)
             and all(torch.is_tensor(t) and t.dim() == 3 and t.shape[0] == 1 for t in pool)
