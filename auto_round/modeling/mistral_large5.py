@@ -712,10 +712,11 @@ class MistralLarge5DecoderLayer(nn.Module):
     """One wide-residual decoder block: mixer (`M` or `*`) + optional FFN (`-` or `E`).
 
     `row_lengths`: the input is one row that holds several, end to end along the tokens. Only the mixer relates
-    tokens to each other, so it runs per row and the rest runs on all of them together.
+    tokens to each other, so it runs per row and the rest runs on all of them together. `row_tokens`
+    (`block_ap.token_pack.RowTokens`): the output of these tokens of the joined rows alone.
     """
 
-    supports_row_lengths = True
+    supports_row_lengths = supports_row_tokens = True
 
     def __init__(self, config: MistralLarge5Config, layer_idx: int) -> None:
         super().__init__()
@@ -749,7 +750,9 @@ class MistralLarge5DecoderLayer(nn.Module):
                     config.hidden_size, config.intermediate_size, config.activation_tanh_clamp_scale
                 )
 
-    def forward(self, hidden_states: torch.Tensor, row_lengths: list[int] | None = None, **kwargs) -> torch.Tensor:
+    def forward(
+        self, hidden_states: torch.Tensor, row_lengths: list[int] | None = None, row_tokens=None, **kwargs
+    ) -> torch.Tensor:
         # hidden_states is `residual_streams`: [B, L, num_streams * hidden_size]
         streams = hidden_states
         mixer_in = self.input_layernorm(self.attention_wide_residual.read(streams))
@@ -758,7 +761,15 @@ class MistralLarge5DecoderLayer(nn.Module):
         if isinstance(self.mlp, MistralLarge5LatentMoE):
             shortcut_in = self.mlp.shortcut_norm(self.mlp.shortcut_wide_residual.read(streams))
 
-        if row_lengths is None or len(row_lengths) == 1:
+        if row_tokens is not None:
+            mixed = []
+            for j, row in enumerate(mixer_in.split(row_lengths, dim=1)):
+                with row_tokens.mixer(j):
+                    mixed.append(self.self_attn(row))
+            mixer_out, streams = row_tokens.take(torch.cat(mixed, dim=1), streams)
+            if shortcut_in is not None:
+                (shortcut_in,) = row_tokens.take(shortcut_in)
+        elif row_lengths is None or len(row_lengths) == 1:
             mixer_out = self.self_attn(mixer_in)
         else:
             mixer_out = torch.cat([self.self_attn(row) for row in mixer_in.split(row_lengths, dim=1)], dim=1)

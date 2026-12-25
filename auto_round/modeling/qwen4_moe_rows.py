@@ -25,14 +25,16 @@ no longer than that does without the indexer, and only the queries past it use t
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import sys
 
 import torch
 
 
-def _joined_forward(layer, hidden_states: torch.Tensor, row_lengths: list[int], row_kwargs: list[dict]):
-    """``Qwen4MoeTextDecoderLayer.forward`` on rows of ``row_lengths`` tokens joined in ``hidden_states`` [1, L, H]."""
+def _joined_forward(layer, hidden_states: torch.Tensor, row_lengths: list[int], row_kwargs: list[dict], row_tokens=None):
+    """``Qwen4MoeTextDecoderLayer.forward`` on rows of ``row_lengths`` tokens joined in ``hidden_states`` [1, L, H].
+    ``row_tokens`` (``block_ap.token_pack.RowTokens``): the output of these tokens alone, [1, tokens, H]."""
     from auto_round.algorithms.quantization.block_ap.stream_kernels import inject
 
     if not len(row_lengths) == len(row_kwargs) > 0 or hidden_states.shape[:2] != (1, sum(row_lengths)):
@@ -42,29 +44,29 @@ def _joined_forward(layer, hidden_states: torch.Tensor, row_lengths: list[int], 
 
     def per_row(x, fn):
         rows = zip(x.split(row_lengths, dim=1), row_lengths, row_kwargs)
-        return torch.cat([fn(row, n, kw) for row, n, kw in rows], dim=1)
+        return torch.cat([fn(j, row, n, kw) for j, (row, n, kw) in enumerate(rows)], dim=1)
 
-    def ple(row, n, kw):
+    def ple(_, row, n, kw):
         return layer.ple(row, kw["ple_input_ids"][:, :n], None, conv_mask=kw.get("conv_mask"))
 
-    def mixer(row, n, kw):
-        if layer.layer_type == "linear_attention":
-            return layer.linear_attn(row, attention_mask=kw.get("conv_mask"))
-        # positions start at 0 in every row; a shared entry may be longer than this row
-        position_embeddings = tuple(p[:, :n] for p in kw["position_embeddings"])
-        with _DensePart(layer.self_attn, n if kw.get("unpadded") else 0) as part:
-            mask = None if part.whole else kw.get("attention_mask")
-            return layer.self_attn(row, position_embeddings, attention_mask=mask)[0]
+    def mixer(j, row, n, kw):
+        with contextlib.nullcontext() if row_tokens is None else row_tokens.mixer(j):
+            if layer.layer_type == "linear_attention":
+                return layer.linear_attn(row, attention_mask=kw.get("conv_mask"))
+            # positions start at 0 in every row; a shared entry may be longer than this row
+            position_embeddings = tuple(p[:, :n] for p in kw["position_embeddings"])
+            with _DensePart(layer.self_attn, n if kw.get("unpadded") else 0) as part:
+                mask = None if part.whole else kw.get("attention_mask")
+                return layer.self_attn(row, position_embeddings, attention_mask=mask)[0]
 
     if layer.ple is not None:
         hidden_states = hidden_states + per_row(hidden_states, ple)
-    for connection, fn in (
-        (layer.attn_hyper_connection, lambda x: per_row(x, mixer)),
-        (layer.mlp_hyper_connection, layer.mlp),
-    ):
-        x, hyper_input, weights = connection(hidden_states)
-        hidden_states = inject(hyper_input, fn(x), weights)
-    return hidden_states
+    x, hyper_input, weights = layer.attn_hyper_connection(hidden_states)
+    y = per_row(x, mixer)
+    if row_tokens is not None:  # from here on every token is on its own
+        y, hyper_input, weights = row_tokens.take(y, hyper_input, weights)
+    x, hyper_input, weights = layer.mlp_hyper_connection(inject(hyper_input, y, weights))
+    return inject(hyper_input, layer.mlp(x), weights)
 
 
 class _DensePart:
@@ -181,12 +183,12 @@ def _patch_class(cls) -> None:
     plain = cls.forward
 
     @functools.wraps(plain)
-    def forward(self, hidden_states, *args, row_lengths=None, row_kwargs=None, **kwargs):
+    def forward(self, hidden_states, *args, row_lengths=None, row_kwargs=None, row_tokens=None, **kwargs):
         if row_lengths is None:
             return plain(self, hidden_states, *args, **kwargs)
-        return _joined_forward(self, hidden_states, row_lengths, row_kwargs)
+        return _joined_forward(self, hidden_states, row_lengths, row_kwargs, row_tokens)
 
     cls.forward = forward
-    cls.supports_row_lengths = cls.needs_row_kwargs = True
+    cls.supports_row_lengths = cls.needs_row_kwargs = cls.supports_row_tokens = True
     cls.prepare_row_kwargs = staticmethod(prepare_row_kwargs)
     _patch_attention(sys.modules[cls.__module__])

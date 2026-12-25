@@ -566,7 +566,14 @@ class BlockAPQuantizer(SignRoundQuantizer):
         draws = cfg.token_share < 1 or cfg.solve_writers  # a training step or the solve runs on some of the tokens
         if draws and not masks and pool is not None:
             masks = [torch.ones(1, t.shape[1], dtype=torch.long) for t in pool]
-        if not (cfg.skip_padding or draws) or not masks or ep_on or runner.token_pack is not None:
+        if not (cfg.skip_padding or draws) or not masks or runner.token_pack is not None:
+            return
+        if ep_on and not (
+            cfg.token_share < 1
+            and pool is not None
+            and getattr(type(block), "supports_row_tokens", False)
+            and self._joins_rows(block, pool)
+        ):
             return
         if runner.is_diffusion or runner.enable_torch_compile:
             return
@@ -1080,10 +1087,12 @@ class BlockAPQuantizer(SignRoundQuantizer):
 
         self._pack_tokens(block, ep_on, active_inputs)
         pack = self.block_forward.token_pack if cached else None
+        if ep_on and cfg.solve_writers:
+            raise NotImplementedError("Block-AP: `solve_writers` does not cover expert parallel blocks yet")
         if (cfg.token_share < 1 or cfg.solve_writers) and pack is None:
             raise NotImplementedError(
-                "Block-AP: `token_share` and `solve_writers` need the fused fake quantization on CUDA, and do not cover "
-                "expert parallel blocks yet"
+                "Block-AP: `token_share` and `solve_writers` need the fused fake quantization on CUDA; `token_share` on "
+                "expert parallel blocks also needs `--bap_micro_tokens` and a decoder layer that takes joined rows"
             )
         if pack is not None:
             context = None
@@ -1102,8 +1111,8 @@ class BlockAPQuantizer(SignRoundQuantizer):
                     finally:
                         self.block_forward.token_pack = pack
 
-                context = context_linears(block, wrappers, one_sample)
-            pack.attach(block, wrappers, context)
+                context = context_linears(block, dense_wrappers, one_sample, units)
+            pack.attach(block, dense_wrappers, context)
             if not getattr(self, "_padding_logged", False):
                 self._padding_logged = True
                 logger.info(
@@ -1357,15 +1366,18 @@ class BlockAPQuantizer(SignRoundQuantizer):
                     drawn = None
                     if cfg.token_share < 1:
                         drawn = pack.draw(indices, device, importance=None if importance is None else importance(ref))
+                        at = pack.drawn
                     pred = self.block_forward.forward_batch(
                         block, x, active_inputs, input_others, indices, tuning.forward_device, row_lengths=lengths
                     )
                     if loss_device is not None:
                         pred = pred.to(loss_device)
                     fused_loss = None
-                    if drawn is not None:
-                        count = sum(counted[i] if counted else pack.length[i] for i in indices)
-                        fused_loss = weighted_mse(pred, ref, drawn, count)
+                    if drawn is not None and joined:  # the mean over the rows of each row's own loss
+                        drawn = (drawn * pack.row_means(indices, device)).index_select(0, at).to(pred.device)
+                        fused_loss = weighted_mse(pred, ref.index_select(1, at.to(ref.device)), drawn, len(indices))
+                    elif drawn is not None:
+                        fused_loss = weighted_mse(pred, ref, drawn, sum(pack.counted[i] for i in indices))
                     elif plain_mse and not joined:
                         mask = torch.cat([valid_token_mask[i].view(-1) for i in indices]) if valid_token_mask else None
                         fused_loss = batch_mse(pred, ref, mask, sum(counted[i] for i in indices) if counted else 0)
