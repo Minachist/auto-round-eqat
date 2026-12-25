@@ -943,6 +943,8 @@ def train_scales_ml5(cfg, ckpt: str, output_dir: str | None = None) -> dict | No
     scorer = ML5Scorer(student, cfg.teacher_model, cfg.kl_chunk, cfg.stash_on_host)
     from auto_round.algorithms.quantization.e2e_qp.policy import lr_groups
 
+    for q in student.dense_params():
+        q.grad_share = cfg.grad_share
     plan = policy["lr_plan"]
     lr_bits = {b: c.lr for b, c in sorted(plan.items())}
     moe_idx = student.moe_layer_indices()

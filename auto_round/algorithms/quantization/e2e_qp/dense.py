@@ -406,6 +406,8 @@ def train_scales(cfg, ckpt: str, output_dir: str | None = None, adapter=None) ->
     thetas = [w.theta for w in wrappers.values()]
     for p in thetas:
         p.requires_grad_(True)
+    for w in wrappers.values():
+        w.grad_share = args.grad_share
     student.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     layers = adapter.text(student).layers
 

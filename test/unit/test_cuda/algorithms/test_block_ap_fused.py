@@ -257,3 +257,47 @@ def test_norm_weight_gradient(gated):
     restore()
     for g, w in zip(got, want):
         assert g.dtype == w.dtype and _rel(g, w) < 5e-3
+
+
+def test_sampled_products_are_unbiased_and_beat_a_uniform_draw():
+    g = torch.Generator("cuda").manual_seed(0)
+    n, share = 512, 0.25
+    size = torch.rand(n, 1, device="cuda", generator=g).pow(8) * 20 + 0.05  # a few rows make up most of the sum
+    a = torch.randn(n, 24, device="cuda", generator=g) * size
+    x = torch.randn(n, 40, device="cuda", generator=g)
+    want = a.T @ x
+    torch.manual_seed(1)
+    draws, counts = [], []
+    for _ in range(600):
+        ga, xa = K.sample_products(a, x, share)
+        draws.append(ga.T @ xa)
+        counts.append(len(ga))
+    draws = torch.stack(draws)
+    assert max(counts) - min(counts) <= 1 and abs(sum(counts) / len(counts) - share * n) <= 2
+    assert (draws.mean(0) - want).norm() < 0.05 * want.norm()
+    error = float((draws - want).square().sum((1, 2)).mean())
+    uniform = float((a.square().sum(1) * x.square().sum(1)).sum() * (1 / share - 1))  # of independent uniform draws
+    assert error < 0.5 * uniform
+    ga, xa = K.sample_products(a * 0, x, share)
+    assert ga.shape == (0, 24) and xa.shape == (0, 40)
+
+
+def test_the_scale_gradient_from_some_tokens():
+    torch.manual_seed(0)
+    layer = E.E2EQuantLinear(
+        torch.randint(0, 8, (64, 256), device="cuda"), torch.full((64, 4), 4.0, device="cuda"), torch.rand(64, 4, device="cuda") + 0.1, 64, 3
+    )
+    x = torch.randn(2, 400, 256, device="cuda", dtype=torch.bfloat16)
+    pull = torch.randn(2, 400, 64, device="cuda") * torch.rand(2, 400, 1, device="cuda").pow(6)
+    grads = {}
+    for share in (1.0, 0.25):
+        layer.grad_share, total, inputs = share, 0.0, []
+        for _ in range(1 if share == 1 else 200):
+            z = x.clone().requires_grad_(True)
+            layer.theta.grad = None
+            (layer(z).float() * pull).sum().backward()
+            total = total + layer.theta.grad
+            inputs.append(z.grad)
+        grads[share] = (total / len(inputs), inputs[0])
+    assert torch.equal(grads[1.0][1], grads[0.25][1])  # what goes on to the layers below keeps all tokens
+    assert (grads[1.0][0] - grads[0.25][0]).norm() < 0.1 * grads[1.0][0].norm()

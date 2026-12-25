@@ -639,7 +639,8 @@ def dq_backward(grad_w, packed, zoff, cbits, group_size, in_features, rows=None)
 
 class DequantLinear(torch.autograd.Function):
     """``y = x @ w.T`` with ``w = (code - zoff) * scale`` built in the forward and again in the
-    backward (not saved: one transient weight at a time); only ``scale`` gets a gradient."""
+    backward (not saved: one transient weight at a time); only ``scale`` gets a gradient, from
+    ``module.grad_share`` of the rows (:func:`sample_products`; all without that attribute)."""
 
     @staticmethod
     def forward(ctx, x, scale, module):
@@ -664,9 +665,28 @@ class DequantLinear(torch.autograd.Function):
         gy = gy.to(x.dtype)
         gx = gy @ w if ctx.needs_input_grad[0] else None
         del w
-        gw = gy.reshape(-1, gy.shape[-1]).t() @ x.reshape(-1, x.shape[-1])
+        gy, x = gy.reshape(-1, gy.shape[-1]), x.reshape(-1, x.shape[-1])
+        share = getattr(m, "grad_share", 1.0)
+        if share < 1:
+            gy, x = sample_products(gy, x, share)
+        gw = gy.t() @ x
         gs = dq_backward(gw, m.packed, m.zoff, m.cbits, m.group_size, m.in_features)
         return gx, gs, None
+
+
+def sample_products(g: torch.Tensor, x: torch.Tensor, share: float) -> tuple[torch.Tensor, torch.Tensor]:
+    """About ``share`` of the rows of ``g`` [n, out] and ``x`` [n, in], those of ``g`` scaled so that ``g^T x`` is the
+    same on average. Row ``t`` is taken with a probability in proportion to ``|g_t| |x_t|``, the size of its product,
+    which is the draw with the least variance: a few tokens make up most of a gradient that comes back from the KL."""
+    from auto_round.algorithms.quantization.block_ap.token_pack import draw_evenly, proportional
+
+    size = g.float().norm(dim=1) * x.float().norm(dim=1)
+    if not bool(size.any()):
+        return g[:0], x[:0]
+    probability = proportional(size, share)
+    taken = draw_evenly(probability).nonzero().squeeze(1)
+    scale = 1 / probability.index_select(0, taken)
+    return (g.index_select(0, taken).float() * scale.unsqueeze(1)).to(g.dtype), x.index_select(0, taken)
 
 
 # ------------------------------------------------------------- linear with cached weight

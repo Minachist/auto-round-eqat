@@ -93,6 +93,13 @@ def build_refine_parser(*, prog: str = "auto_round refine") -> argparse.Argument
     g.add_argument(
         "--min_lr_factor", type=float, default=d.min_lr_factor, help="The cosine schedule ends at lr / this."
     )
+    g.add_argument(
+        "--grad_share",
+        type=float,
+        default=d.grad_share,
+        help="Compute the scale gradients of the linears from this share of the tokens, drawn in proportion to their "
+        "part in it (e.g. 0.25; the routed experts of a MoE take all of theirs).",
+    )
     g.add_argument("--clip_grad", type=float, default=d.clip_grad, help="Max gradient norm (<= 0: off).")
     g.add_argument("--adam_eps", type=float, default=d.adam_eps, help="AdamW eps (default 1e-8).")
     g.add_argument(
