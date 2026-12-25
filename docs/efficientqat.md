@@ -217,17 +217,20 @@ The options together, for a dense model on three GPUs (with the arguments of [St
 ```
 
 Measured on Qwen3.5 with group size 128, after stage 1, one run each. The KL is the one of `auto_round eval` on 64 / 192
-chats that are not in the calibration data. The usual training takes 2048 rows. All runs use 3 passes,
-`--bap_scale_init search` and the same learning-rate constant for both columns of a line (0.12 for 0.8B, 0.106 for 4B).
+chats that are not in the calibration data. The usual training takes 2048 rows and 3 passes, and so do the options unless
+the line says otherwise. All runs use `--bap_scale_init search`, and both runs of a line the same learning-rate constant
+(0.12 for 0.8B, 0.106 for 4B).
 
 | Model | Rows | Multiply-adds | KL, usual training | KL, these options | Time |
 | --- | --- | --- | --- | --- | --- |
-| 4B W3, three RTX 3090 | 2048 | 0.50 | 0.0503 / 0.0462 | 0.0474 / 0.0443 | 1557 s -> 1151 s |
+| 4B W3, three RTX 3090 | 2048 | 0.50 | 0.0503 / 0.0462 | 0.0478 / 0.0442 | 1557 s -> 1119 s |
+| 4B W3, 2 passes | 2048 | 0.42 | 0.0503 / 0.0462 | 0.0495 / 0.0460 | 1557 s -> 935 s |
 | 0.8B W3, one RTX 3090 | 1024 | 0.27 | 0.0553 / 0.0568 | 0.0538 / 0.0546 | 910 s -> 473 s |
 | 0.8B W4 | 1024 | 0.27 | 0.0158 / 0.0166 | 0.0151 / 0.0156 | |
 | 0.8B W2 asymmetric | 2048 | 0.53 | 0.2408 / 0.2435 | 0.2208 / 0.2226 | |
 
-* The gain is smaller after stage 2: 0.0424 / 0.0393 against 0.0407 / 0.0384 for the 4B.
+* A second run of the 4B with 3 passes gave 0.0474 / 0.0443. After stage 2 it was 0.0407 / 0.0384, against 0.0424 /
+  0.0393 from the usual stage 1.
 * The token probes are measured once per model, which is not counted above: 125 s for the 4B on one GPU. Without them the
   KL of the 4B is about that of the usual training (0.0503 / 0.0468).
 * Fewer rows are not always enough. On the 4B, 1024 rows with the same number of updates gave a 4 to 7% higher KL
