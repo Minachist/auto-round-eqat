@@ -1141,9 +1141,10 @@ class BlockAPQuantizer(SignRoundQuantizer):
             if getattr(self, "_token_probes", None) is None:
                 self._token_probes = TokenProbes(cfg.token_probes)
             probed = self._token_probes.layer(block_ctx.block_name)
+            if self._token_probes.weighs(probed):
 
-            def importance(ref):
-                return self._token_probes.importance(probed, ref)
+                def importance(ref):
+                    return self._token_probes.importance(probed, ref)
 
         # for the end-of-block report: where the grid started
         init_zero = [w.zero_point.detach().round().clone() if w.zero_point is not None else None for w in wrappers]

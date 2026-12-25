@@ -211,7 +211,8 @@ class BlockAPConfig(SignRoundConfig):
             width of 3584; at 9216 all tokens lower a block's own error by another 3 to 6%.
         token_probes: File of ``sensitivity.py``, fitted on a few rows of the same BF16 model: what the error of a token
             counts for the final KL, predicted from the reference output. The loss (and ``solve_writers``) weighs the
-            tokens by its square root and draws them in proportion. Needs ``token_share`` < 1.
+            tokens by its square root and draws them in proportion, in the blocks the file has a probe for (by default
+            the second half). Needs ``token_share`` < 1.
         **kwargs: Forwarded to :class:`SignRoundConfig` (``nblocks``,
             ``enable_quanted_input``, ``nsamples``, ...). ``iters`` is derived from
             ``epochs`` and only used for logging and scheduling heuristics.

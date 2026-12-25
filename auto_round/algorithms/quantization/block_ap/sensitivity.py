@@ -30,6 +30,10 @@ measured rows, explains most of the variance of ``log E |g_t|^2``. :func:`measur
 
 and Block-AP (``--bap_token_probes probes.npz``) reads the sensitivity of every calibration token off the reference
 outputs it has anyway. :data:`POWER` tempers it: weights in full proportion take too much from the other tokens.
+
+The first half of the blocks gets no probe, and their tokens all count the same (``--first_block``). The blocks behind
+them still even out a part of their errors, whatever token those sit on. On Qwen3.5-4B weights in the first blocks did
+harm, and weights in the second half alone lowered the KL by 5%.
 """
 
 from __future__ import annotations
@@ -68,6 +72,10 @@ class TokenProbes:
         if not found or not int(found[-1]) < len(self.probes):
             raise ValueError(f"no token probe for block {block_name!r} (the file holds {len(self.probes)} layers)")
         return int(found[-1])
+
+    def weighs(self, layer: int) -> bool:
+        """Whether the tokens of this block count differently (a probe of zeros: all the same)."""
+        return bool(self.probes[layer].any())
 
     @torch.no_grad()
     def importance(self, layer: int, reference: torch.Tensor) -> torch.Tensor:
@@ -111,8 +119,8 @@ def _label_gradient(tail, hidden: torch.Tensor, chunk: int = 256) -> torch.Tenso
     return torch.cat(grads, dim=1)
 
 
-def _row_sensitivities(text, tail, ids: torch.Tensor):
-    """For one row, layer by layer from the last to the first: ``(index, output, E |g|^2 / hidden [tokens])``.
+def _row_sensitivities(text, tail, ids: torch.Tensor, first: int = 0):
+    """For one row, layer by layer from the last to ``first``: ``(index, output, E |g|^2 / hidden [tokens])``.
 
     The layers' inputs are kept from a forward pass; every layer then runs again with a graph of its own, so that one
     layer's activations are all the memory it takes (and a layer that is offloaded is loaded when its turn comes)."""
@@ -123,7 +131,7 @@ def _row_sensitivities(text, tail, ids: torch.Tensor):
         calls.append((hidden.detach(), args[1:], {k: v for k, v in kwargs.items() if k != "hidden_states"}))
 
     try:
-        for layer in text.layers:
+        for layer in text.layers[first:]:
             hooks.append(layer.register_forward_pre_hook(keep, with_kwargs=True))
         last = []
         hooks.append(text.layers[-1].register_forward_hook(lambda _m, _a, out: last.append(_hidden(out).detach())))
@@ -133,7 +141,7 @@ def _row_sensitivities(text, tail, ids: torch.Tensor):
         for hook in hooks:
             hook.remove()
     grad = _label_gradient(tail, last[0])
-    for index in reversed(range(len(calls))):
+    for index in reversed(range(first, len(text.layers))):
         hidden, args, kwargs = calls.pop()
         hidden = hidden.requires_grad_(True)
         with torch.enable_grad():
@@ -148,9 +156,9 @@ def _hidden(out):
     return out[0] if isinstance(out, tuple) else out
 
 
-def measure(model, rows: list, held_out: int = 8, log=print) -> np.ndarray:
+def measure(model, rows: list, held_out: int = 8, first: int = 0, log=print) -> np.ndarray:
     """The probes [layers, hidden + 1] of ``model`` (a causal language model in bf16) from ``rows``, 1-D tensors of
-    token ids. The last ``held_out`` rows only tell how well the probes predict."""
+    token ids; zeros for the layers before ``first``. The last ``held_out`` rows only tell how well the probes predict."""
     from auto_round.algorithms.quantization.e2e_qp.teacher import fuse_norms
     from auto_round.eval.kld import decoder
 
@@ -163,7 +171,7 @@ def measure(model, rows: list, held_out: int = 8, log=print) -> np.ndarray:
     try:
         for r, ids in enumerate(rows):
             fitting = r < len(rows) - held_out
-            for i, out, square in _row_sensitivities(text, lambda h: head(text.norm(h)), ids):
+            for i, out, square in _row_sensitivities(text, lambda h: head(text.norm(h)), ids, first):
                 if fitting:
                     seen = totals.setdefault(i, [0.0, 0])
                     seen[0] += float(square.sum())
@@ -181,15 +189,18 @@ def measure(model, rows: list, held_out: int = 8, log=print) -> np.ndarray:
                 log(f"[sensitivity] {r + 1} of {len(rows)} rows, {time.time() - start:.0f} s")
     finally:
         restore()
-    probes = torch.stack([fits[i].solve().float().cpu() for i in range(len(text.layers))])
+    size = fits[len(text.layers) - 1].xt.numel()
+    probes = torch.stack(
+        [fits[i].solve().float().cpu() if i >= first else torch.zeros(size) for i in range(len(text.layers))]
+    )
     if held:
         scores = []
-        for i in range(len(text.layers)):
+        for i in range(first, len(text.layers)):
             x = torch.cat([h[1] for h in held if h[0] == i])
             t = torch.cat([h[2] for h in held if h[0] == i])
             scores.append(1 - float((x @ probes[i] - t).square().mean() / t.var()))
         log(
-            "[sensitivity] variance of the log sensitivity explained on held-out rows: "
+            f"[sensitivity] variance of the log sensitivity explained on held-out rows, blocks {first} on: "
             + " ".join(f"{s:.2f}" for s in scores)
         )
     return probes.numpy()
@@ -204,12 +215,19 @@ def main(argv=None) -> None:
     parser.add_argument("--dataset", required=True, help=".npy of token ids [N, L] (<file>_len.npy: real lengths).")
     parser.add_argument("--nsamples", type=int, default=64, help="Rows to measure, 8 of them only to check the fit.")
     parser.add_argument("--seqlen", type=int, default=2048)
+    parser.add_argument(
+        "--first_block",
+        type=int,
+        default=None,
+        help="The first block whose tokens are weighed (default: half of the blocks; 0: all of them). The tokens of "
+        "the blocks before it count the same.",
+    )
     parser.add_argument("--output", required=True, help="The .npz to write, for --bap_token_probes.")
     parser.add_argument("--device_map", default="0", help="A device, 'auto', or a JSON module -> device map.")
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args(argv)
     from auto_round.calibration.token_rows import load_lens
-    from auto_round.eval.kld import load_model, parse_device_map
+    from auto_round.eval.kld import decoder, load_model, parse_device_map
 
     torch.manual_seed(args.seed)
     ids = np.load(args.dataset, mmap_mode="r")
@@ -219,10 +237,14 @@ def main(argv=None) -> None:
     lengths = [ids.shape[1] if lens is None else int(lens[i]) for i in range(args.nsamples)]
     rows = [torch.tensor(ids[i, : min(n, args.seqlen)].astype(np.int64)) for i, n in enumerate(lengths)]
     model = load_model(args.model, parse_device_map(args.device_map))
-    probes = measure(model, rows, log=lambda text: print(text, flush=True))
+    layers = len(decoder(model).layers)
+    first = layers // 2 if args.first_block is None else args.first_block
+    if not 0 <= first < layers:
+        parser.error(f"--first_block must be between 0 and {layers - 1}")
+    probes = measure(model, rows, first=first, log=lambda text: print(text, flush=True))
     with open(args.output, "wb") as f:
         np.savez(f, probes=probes)
-    print(f"[sensitivity] wrote {args.output}: {probes.shape[0]} probes of {probes.shape[1]} numbers", flush=True)
+    print(f"[sensitivity] wrote {args.output}: {layers} blocks, weights from block {first} on", flush=True)
 
 
 if __name__ == "__main__":
