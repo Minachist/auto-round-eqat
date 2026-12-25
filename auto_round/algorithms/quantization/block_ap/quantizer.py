@@ -28,6 +28,7 @@ import torch
 from auto_round.algorithms.quantization.block_ap import expert_parallel as _ep
 from auto_round.algorithms.quantization.block_ap.config import BlockAPConfig
 from auto_round.algorithms.quantization.block_ap.expert_stack import stack_wrappers
+from auto_round.algorithms.quantization.block_ap.stream_kernels import batch_mse, row_mse
 from auto_round.algorithms.quantization.block_ap.wrapper import WrapperLinearBlockAP
 from auto_round.algorithms.quantization.sign_round.quantizer import SignRoundQuantizer, resolve_loss_device
 from auto_round.algorithms.registry import register_quantizer
@@ -186,6 +187,31 @@ class _ShardStream:
         return out
 
 
+class _LengthMatchedStream(_ShardStream):
+    """:class:`_ShardStream` for rows that cost more or less with their length (joined rows of a MoE block, rows whose
+    padding is left out): the ranks wait for each other in every MoE layer and in the gradient reduction, so a step
+    takes as long as the rank with the most tokens. Each rank orders its samples by length and all of them draw the same
+    places in that order (``rng`` is the same on every rank), one from each of ``per_step`` bands from short to long:
+    the ranks' forwards hold about as many tokens as each other, and a step's as the next one's. A pass still takes
+    every sample at most once; the few that do not fill a step are drawn anew for each pass."""
+
+    def __init__(self, indices, lengths, rng, per_step: int):
+        super().__init__(sorted(indices, key=lambda i: (lengths[i], i)), rng)
+        self.per_step = per_step
+
+    def take(self, n):
+        if self.pos >= len(self.order):
+            steps = len(self.indices) // self.per_step
+            places = sorted(self.rng.sample(range(len(self.indices)), steps * self.per_step))
+            bands = [places[b * steps : (b + 1) * steps] for b in range(self.per_step)]
+            for band in bands:
+                self.rng.shuffle(band)
+            self.order, self.pos = [self.indices[band[s]] for s in range(steps) for band in bands], 0
+        out = self.order[self.pos : self.pos + n]
+        self.pos += n
+        return out
+
+
 class _GradReducer:
     """Sum the step's gradients over the torchrun ranks, overlapped with the backward pass.
 
@@ -254,8 +280,9 @@ class _GradReducer:
                     buf.copy_(wrapper._gbuf)
                 self.works.append(self.dist.all_reduce(buf, op=self.dist.ReduceOp.SUM, async_op=True))
 
-    def wait(self):
-        """Reduce the fp parameters' gradients and make the current stream wait for everything."""
+    def wait(self, copy_back: bool = True) -> dict:
+        """Reduce the fp parameters' gradients and make the current stream wait for everything. With a staging buffer
+        per linear the sums are copied back into the gradient buffers, or left there: ``{id(wrapper): its sum}``."""
         if self.fp_masters:
             grads = [m.grad if m.grad is not None else torch.zeros_like(m) for m in self.fp_masters]
             flat = torch.cat([g.reshape(-1) for g in grads])
@@ -267,11 +294,12 @@ class _GradReducer:
                 offset += n
         for work in self.works:
             work.wait()  # the current (main) stream waits for the reductions
-        if self.staging is not None:
+        if self.staging is not None and copy_back:
             for wrapper in self.order:
                 wrapper._gbuf.copy_(self.staging[id(wrapper)])
         self.works = []
         self.events = {}
+        return self.staging if self.staging is not None and not copy_back else {}
 
     def check_in_sync(self, tensors, what="parameters"):
         """Raise if the ranks' tensors drifted apart (checked once per epoch)."""
@@ -458,6 +486,23 @@ class BlockAPQuantizer(SignRoundQuantizer):
         self.train_fp_params = config.train_fp_params
         self._block_ap_config = config
 
+    @staticmethod
+    def _one_pass_step(optimizer, reducer, own_experts, units, dense_wrappers, fp_masters) -> torch.Tensor:
+        """A step's update of all quantized linears by ``AdamWStates.unit_step``; the experts' runs while the replicated
+        linears' gradients are reduced. ``[2]``: the squared gradient norms of this rank's experts and of the rest."""
+        zero = optimizer.param_groups[0]["params"][0].new_zeros(())
+        if reducer is None:
+            experts, rest = None, optimizer.unit_step(units)
+        else:
+            reducer.issue()
+            experts = optimizer.unit_step(own_experts) if own_experts else None
+            rest = optimizer.unit_step(dense_wrappers, reducer.wait(copy_back=False))
+        grads = [m.grad for m in fp_masters if m.grad is not None]
+        if grads:
+            fp = torch.cat([g.reshape(-1) for g in grads]).float().square().sum()
+            rest = fp if rest is None else rest + fp
+        return torch.stack([zero if x is None else x.float() for x in (experts, rest)])
+
     def _join_steps(self, plan, pool, cap, device):
         """The micro batches of every step repacked to join up to ``cap`` tokens. A step has as many as the rank that
         needs the most: under expert parallel every rank runs the same number of forwards."""
@@ -481,17 +526,19 @@ class BlockAPQuantizer(SignRoundQuantizer):
         torchrun the block's unfused MoE experts are expert parallel (``expert_parallel``) from the reference
         collection to the output collection, after which rank 0 receives the other ranks' quantized experts."""
         cfg = self._block_ap_config
-        restore = None
+        restores = []
         self._fused_norms = 0
         if cfg.fused_norm and torch.cuda.is_available():
             from auto_round.algorithms.quantization.block_ap.norm_kernels import fuse_rmsnorms
+            from auto_round.algorithms.quantization.block_ap.stream_kernels import fuse_streams
 
-            restore = fuse_rmsnorms(block)
-            self._fused_norms = restore.count
+            restores = [fuse_rmsnorms(block), fuse_streams(block)]
+            self._fused_norms = restores[0].count
         plans = []
         try:
             plans = self._ep_attach(block, fp_inputs)
             self._set_row_packs(block, fp_inputs, bool(plans))
+            self._pack_tokens(block, bool(plans))
             yield
             for module, plan in plans:
                 self._ep_report(module, plan)
@@ -500,8 +547,28 @@ class BlockAPQuantizer(SignRoundQuantizer):
             self.block_forward.row_packs = None
             for module, _ in plans:
                 _ep.detach(module)
-            if restore is not None:
+            for restore in restores:
                 restore()
+            if self.block_forward.token_pack is not None:
+                self.block_forward.token_pack.close()
+                self.block_forward.token_pack = None
+
+    def _pack_tokens(self, block, ep_on: bool) -> None:
+        """Leave the calibration rows' padding out of the block's matrix products (``skip_padding``) for as long as the
+        block's pipeline runs. The first block's reference collection comes before the masks are known."""
+        from auto_round.algorithms.quantization.block_ap.token_pack import LEAST_PADDING, TokenPack
+
+        masks = getattr(self, "_cached_valid_token_mask", None)
+        runner = self.block_forward
+        if not self._block_ap_config.skip_padding or not masks or ep_on or runner.token_pack is not None:
+            return
+        if runner.is_diffusion or runner.enable_torch_compile:
+            return
+        pack = TokenPack(block, masks)
+        if pack.share < LEAST_PADDING:
+            pack.close()
+            return
+        runner.token_pack = pack
 
     def _joins_rows(self, block, pool) -> bool:
         """Whether this block's forwards take several rows joined along the tokens (``micro_tokens``)."""
@@ -516,14 +583,17 @@ class BlockAPQuantizer(SignRoundQuantizer):
         )
 
     def _set_row_packs(self, block, fp_inputs, ep_on: bool) -> None:
-        """The collections' forwards: consecutive samples joined up to ``micro_tokens``, the same packs on every rank."""
+        """The collections' forwards: samples joined up to ``micro_tokens``. The ranks run as many as each other and
+        wait in every MoE layer, so each takes its samples in the order of their lengths, in the same packs."""
         self.block_forward.row_packs = None
         if not (ep_on and self._joins_rows(block, fp_inputs)):
             return
         lengths = [int(t.shape[1]) for t in fp_inputs]
-        self.block_forward.row_packs = _ep.consecutive_packs(
-            _ep.gather_ints(lengths, device_manager.device), self._block_ap_config.micro_tokens
+        order = sorted(range(len(lengths)), key=lambda i: (lengths[i], i))
+        packs = _ep.consecutive_packs(
+            _ep.gather_ints([lengths[i] for i in order], device_manager.device), self._block_ap_config.micro_tokens
         )
+        self.block_forward.row_packs = [[order[k] for k in pack] for pack in packs]
 
     def _ep_attach(self, block, fp_inputs) -> list:
         """Make the block's unfused MoE experts expert parallel (torchrun only); [(module, plan)]."""
@@ -933,9 +1003,10 @@ class BlockAPQuantizer(SignRoundQuantizer):
         trainable = [p for g in groups for p in g["params"]]
         cached = cfg.fused_qdq and all(w.fused for w in wrappers)
         fused_adam = cached and all(p.is_cuda for p in trainable)
-        if bf16_states or stacks:
-            from auto_round.algorithms.quantization.block_ap.optim import AdamWStates
+        from auto_round.algorithms.quantization.block_ap.optim import AdamWStates
 
+        one_pass = cached and all(AdamWStates.takes_unit(u) for u in units)
+        if bf16_states or stacks or one_pass:
             # the same seed on every rank: replicated bf16-state parameters get the same rounding noise
             optimizer = AdamWStates(
                 groups, weight_decay=self.weight_decay, seed=zlib.crc32(block_ctx.block_name.encode())
@@ -954,12 +1025,23 @@ class BlockAPQuantizer(SignRoundQuantizer):
                 for wrapper in units:
                     wrapper.refresh()
 
+        self._pack_tokens(block, ep_on)
+        if cached and self.block_forward.token_pack is not None:
+            self.block_forward.token_pack.attach(block, wrappers)
+            if not getattr(self, "_padding_logged", False):
+                self._padding_logged = True
+                logger.info(
+                    "Block-AP: %.1f%% of the calibration tokens are padding, left out of the matrix products",
+                    100 * self.block_forward.token_pack.share,
+                )
+
         # for the end-of-block report: where the grid started
         init_zero = [w.zero_point.detach().round().clone() if w.zero_point is not None else None for w in wrappers]
         init_scale = [w.current_scale().detach().abs().clone() for w in wrappers]
 
         # weight trust box (in grid steps of the initial scale)
         trust = []
+        one_pass = one_pass and not cfg.weight_trust > 0 and not cfg.ema_decay > 0
         if cfg.weight_trust > 0:
             for wrapper in units:
                 w = wrapper.weight_param()
@@ -1014,13 +1096,17 @@ class BlockAPQuantizer(SignRoundQuantizer):
         if ddp:
             # every rank takes its share of each global batch; the remainder rotates over the ranks so
             # that every shard is read at the same rate
-            shard = _ShardStream(
-                train_idx,
-                random.Random(
-                    (get_data_parallel_seed() << 20) ^ (rank << 16) ^ zlib.crc32(block_ctx.block_name.encode())
-                ),
-            )
             base, extra = divmod(global_batch, world)
+            seed = (get_data_parallel_seed() << 20) ^ zlib.crc32(block_ctx.block_name.encode())
+            lengths = None  # the tokens a sample costs, when that differs from sample to sample
+            if ep_on and self._joins_rows(block, active_inputs):
+                lengths = [int(t.shape[1]) for t in active_inputs]
+            elif self.block_forward.token_pack is not None:
+                lengths = self.block_forward.token_pack.keep
+            if lengths is not None and extra == 0 and len(train_idx) >= base:
+                shard = _LengthMatchedStream(train_idx, lengths, random.Random(seed), base)
+            else:
+                shard = _ShardStream(train_idx, random.Random(seed ^ (rank << 16)))
 
             # the share goes through in one micro batch (AR_BAP_DDP_MICRO caps it), so the gradient
             # all-reduce overlaps the whole backward pass
@@ -1142,6 +1228,8 @@ class BlockAPQuantizer(SignRoundQuantizer):
             # the whole sample order up front (the same draws as drawing it step by step)
             plan = [step_chunks(t) for t in range(total_steps)]
             joined = ep_on and self._joins_rows(block, active_inputs)
+            plain_mse = cfg.loss_type not in ("kl_full", "token_rel")
+            counted = [int(torch.count_nonzero(m)) for m in valid_token_mask] if valid_token_mask else None
             if joined:
                 plan = self._join_steps(plan, active_inputs, cfg.micro_tokens, device)
             flat = [chunk for chunks in plan for chunk in chunks]
@@ -1152,6 +1240,12 @@ class BlockAPQuantizer(SignRoundQuantizer):
             ep_ids = {id(p) for w in (stacks or ep_wrappers) for p in w.parameters()}
             dense_trainable = [p for p in trainable if id(p) not in ep_ids]
             ep_trainable = [p for p in trainable if id(p) in ep_ids]
+            # The gradient, AdamW and the requantization of a linear in one pass over its tensors: for that the clipping
+            # factor would have to be known before the pass that yields the norm. The first step runs separate passes;
+            # if its norm is far below the limit the block goes on in one pass, and every epoch checks the largest norm.
+            one_pass = one_pass and not os.environ.get("AR_BAP_DEBUG_SYNC")
+            unclipped = one_pass and not self.clip_grad > 0
+            largest = torch.zeros(2, device=device)  # squared gradient norms: this rank's experts, everything else
             micro = 0
             for t, chunks in enumerate(plan):
                 if reducer is not None:
@@ -1171,7 +1265,15 @@ class BlockAPQuantizer(SignRoundQuantizer):
                     )
                     if loss_device is not None:
                         pred = pred.to(loss_device)
-                    if joined:
+                    fused_loss = None
+                    if plain_mse and not joined:
+                        mask = torch.cat([valid_token_mask[i].view(-1) for i in indices]) if valid_token_mask else None
+                        fused_loss = batch_mse(pred, ref, mask, sum(counted[i] for i in indices) if counted else 0)
+                    if fused_loss is not None:
+                        losses = [fused_loss]
+                    elif joined and plain_mse and not valid_token_mask:
+                        losses = row_mse(pred, ref, lengths).unbind()
+                    elif joined:
                         # the mean over the rows of each row's own loss, as with one micro batch per row
                         rows = zip(pred.split(lengths, dim=1), ref.split(lengths, dim=1), indices)
                         losses = [block_loss(p, r, [i]) for p, r, i in rows]
@@ -1199,7 +1301,11 @@ class BlockAPQuantizer(SignRoundQuantizer):
                 for param, master in fp_pairs:
                     master.grad = None if param.grad is None else param.grad.detach().float()
                     param.grad = None
-                if reducer is not None:
+                if unclipped:
+                    own = stacks or ep_wrappers
+                    squares = self._one_pass_step(optimizer, reducer, own, units, dense_wrappers, fp_masters)
+                    largest = torch.maximum(largest, squares)
+                elif reducer is not None:
                     reducer.issue()
                     for unit in stacks:  # this rank's experts take no part in the reduction: work while it runs
                         unit.backward_qdq()
@@ -1207,17 +1313,20 @@ class BlockAPQuantizer(SignRoundQuantizer):
                     if os.environ.get("AR_BAP_DEBUG_SYNC"):
                         reducer.check_in_sync([w._gbuf for w in reducer.order], f"step {step} gradient buffers")
                         reducer.check_in_sync(dense_trainable, f"step {step} parameters before the update")
-                if cached:
+                if cached and not unclipped:
                     for wrapper in units if reducer is None else dense_wrappers:
                         wrapper.backward_qdq()
                     if reducer is not None and not stacks:
                         for wrapper in ep_wrappers:
                             wrapper.backward_qdq()
-                if self.clip_grad > 0:
+                in_one_pass = unclipped
+                if self.clip_grad > 0 and not unclipped:
                     if ep_on:
-                        _ep_clip_grad_norm(dense_trainable, ep_trainable, self.clip_grad, device)
+                        norm = _ep_clip_grad_norm(dense_trainable, ep_trainable, self.clip_grad, device)
                     else:
-                        torch.nn.utils.clip_grad_norm_(trainable, self.clip_grad)
+                        norm = torch.nn.utils.clip_grad_norm_(trainable, self.clip_grad)
+                    if t == 0:
+                        unclipped = one_pass and float(norm) < self.clip_grad / 30
                 optimizer.step()
                 if t < 2:
                     _memlog(f"step {t} optimizer")
@@ -1233,10 +1342,24 @@ class BlockAPQuantizer(SignRoundQuantizer):
                         decay = min(cfg.ema_decay, (1 + step) / (10 + step))
                         for e, p in zip(ema, trainable):
                             e.lerp_(p.detach(), 1 - decay)
-                refresh()
+                if not in_one_pass:
+                    refresh()
                 if cached:
                     for wrapper in units:
                         wrapper.begin_step()
+                if unclipped and self.clip_grad > 0 and step % steps_per_epoch == 0:
+                    experts, rest = (float(x) for x in largest)
+                    if ep_on:
+                        experts = all_reduce_values([experts], device)[0]
+                    if experts + rest > self.clip_grad**2:  # an upper bound of the largest norm of all ranks
+                        logger.warning(
+                            "Block-AP %s: the gradient norm reached up to %.3g, over the limit of %.3g, in steps that "
+                            "did not clip it; clipping from here on",
+                            block_ctx.block_name,
+                            math.sqrt(experts + rest),
+                            self.clip_grad,
+                        )
+                        unclipped = False
                 if reducer is not None and step % steps_per_epoch == 0:
                     reducer.check_in_sync(dense_trainable)  # this rank's experts differ from the others' by design
                 # cosine per group, stepped after the update as EfficientQAT does
@@ -1269,6 +1392,8 @@ class BlockAPQuantizer(SignRoundQuantizer):
                 n for n, t in list(block.named_parameters()) + list(block.named_buffers()) if t.dtype == torch.float32
             ]
             logger.info("[memlog] after training: fp32 params/buffers in the block (%d): %s", len(f32), f32[:12])
+        if self.block_forward.token_pack is not None:
+            self.block_forward.token_pack.detach()
         if cached:
             for wrapper in units:
                 wrapper.disable_cache()

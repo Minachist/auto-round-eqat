@@ -21,14 +21,14 @@ owner wraps, trains and holds that expert. The other parts of the block stay rep
 Forward of a MoE layer on every rank (its own tokens):
 
 1. route its tokens (the router is replicated and not trained);
-2. send each (token, expert) pair to the expert's owner (``all_to_all_single``, the counts first);
-3. the owner runs its experts on the rows it received, from every rank;
-4. send the outputs back, weight them with the routing weights and sum over top-k on the token's rank.
+2. send each token once to every rank that owns one of its experts (:mod:`.expert_exchange`);
+3. the owner runs its experts on the rows it received, from every rank, and sums their weighted outputs per token;
+4. send the sums back and add the ranks' parts on the token's rank.
 
-The two row exchanges are autograd functions (``torch.distributed.nn.functional.all_to_all_single``), so the
-backward sends the output gradients to the owners and the input gradients back. An expert's weight gradient
-then sums the contributions of every rank's tokens, which is what the data-parallel all-reduce gives the
-replicated weights: the experts are left out of that all-reduce.
+The backward sends the output gradients to the owners and the input gradients back the same way. An expert's weight
+gradient then sums the contributions of every rank's tokens, which is what the data-parallel all-reduce gives the
+replicated weights: the experts are left out of that all-reduce. Experts that are more than matrix products (hooks,
+biases, activation quantization) take the general path: one row per (token, expert) pair, weighted on the token's rank.
 
 Every rank has to call the collectives the same number of times in the same order: every forward of the
 block (reference collection, tuning micro batches, held-out evaluation, output collection) must run on every
@@ -44,6 +44,8 @@ import torch
 import torch.distributed as dist
 from torch import nn
 
+from auto_round.algorithms.quantization.block_ap.expert_exchange import Owners, exchange, make_route
+from auto_round.algorithms.quantization.block_ap.kernels import joined_silu_glu, silu_glu
 from auto_round.utils import logger
 
 
@@ -56,12 +58,13 @@ class EPPlan:
     world: int
     group: object = None
     owner_dev: dict = field(default_factory=dict)  # device -> owner as an int64 tensor
+    owners: Owners = None  # the same for the exchange of one row per token and rank
     tokens_sent: int = 0  # routed rows this rank sent (statistics)
     tokens_computed: int = 0  # rows this rank's experts computed
 
-    @property
-    def local(self) -> list[int]:
-        return [e for e, o in enumerate(self.owner) if o == self.rank]
+    def __post_init__(self):
+        self.owners = Owners(self.owner, self.rank, self.world, self.group)
+        self.local = [e for e, o in enumerate(self.owner) if o == self.rank]
 
     def owner_on(self, device) -> torch.Tensor:
         key = str(device)
@@ -91,7 +94,12 @@ def expert_modules(block: nn.Module) -> list[tuple[str, nn.Module]]:
 
 def _projections(expert: nn.Module) -> list[tuple[str, nn.Module]]:
     """The expert's weight-carrying children (gate_proj / up_proj / down_proj; not the activation)."""
-    return [(n, c) for n, c in expert.named_children() if isinstance(getattr(c, "weight", None), torch.Tensor)]
+    names = ("gate_proj", "up_proj", "down_proj")
+    return [
+        (n, c)
+        for n, c in expert.named_children()
+        if isinstance(getattr(c, "weight", None), torch.Tensor) or (n in names and hasattr(c, "orig_layer"))
+    ]
 
 
 def _a2a_counts(send_counts: torch.Tensor, group) -> torch.Tensor:
@@ -128,14 +136,17 @@ def _expert_mlp(module: nn.Module, expert: nn.Module, x: torch.Tensor) -> torch.
     return expert.down_proj(mid)
 
 
-def _experts_mid(module: nn.Module, parts: list[torch.Tensor]) -> torch.Tensor:
-    """The input of down_proj from the outputs of up_proj (``[up]``) or of gate_proj and up_proj (``[gate, up]``);
-    row by row, so rows of several experts go through together."""
-    if len(parts) == 1:
+def _experts_mid(module: nn.Module, parts: list[torch.Tensor], gated: bool) -> torch.Tensor:
+    """The input of down_proj from the outputs of up_proj (``[up]``) or, ``gated``, of gate_proj and up_proj
+    (``[gate, up]``, or both side by side in one tensor); row by row, so rows of several experts go through together."""
+    if not gated:
         return module.act_fn(parts[0])
     if hasattr(module, "_apply_gate"):
-        return module._apply_gate(torch.cat(parts, dim=-1))
-    return module.act_fn(parts[0]) * parts[1]
+        return module._apply_gate(parts[0] if len(parts) == 1 else torch.cat(parts, dim=-1))
+    if type(module.act_fn).__name__ in ("SiLU", "SiLUActivation"):
+        return joined_silu_glu(parts[0]) if len(parts) == 1 else silu_glu(*parts)
+    gate, up = parts[0].chunk(2, dim=-1) if len(parts) == 1 else parts
+    return module.act_fn(gate) * up
 
 
 def _plain_weight(layer: nn.Module):
@@ -154,88 +165,154 @@ def _plain_weight(layer: nn.Module):
 MID_ROWS = 8192
 
 
-def _accumulate(wrapper: nn.Module, gy: torch.Tensor, x: torch.Tensor) -> None:
-    """Add ``gy.T @ x`` to the wrapper's fp32 weight gradient, as ``CachedQLinear.backward`` does."""
-    if wrapper._accum_fresh:
-        torch.mm(gy.t(), x, out_dtype=torch.float32, out=wrapper._gbuf)
-        wrapper._accum_fresh = False
+def _accumulate(wrappers: tuple, gbuf: torch.Tensor, gy: torch.Tensor, x: torch.Tensor) -> None:
+    """Add ``gy.T @ x`` to the wrappers' fp32 weight gradient, as ``CachedQLinear.backward`` does."""
+    if wrappers[0]._accum_fresh:
+        torch.mm(gy.t(), x, out_dtype=torch.float32, out=gbuf)
+        for wrapper in wrappers:
+            wrapper._accum_fresh = False
     else:
-        torch.addmm(wrapper._gbuf, gy.t(), x, out_dtype=torch.float32, out=wrapper._gbuf)
+        torch.addmm(gbuf, gy.t(), x, out_dtype=torch.float32, out=gbuf)
+
+
+def _joined(gate: nn.Module, up: nn.Module):
+    """``(weight, gradient buffer)`` of an expert's gate_proj and up_proj as one matrix each, when they lie next to each
+    other in an :class:`ExpertStack`, else ``None``: both take the same rows, so one matrix product serves both."""
+    if not (getattr(gate, "_cached", False) and getattr(up, "_cached", False)):
+        return None
+    if gate._pair is None or gate._pair[0] is not gate._wq:
+        for a, b in ((gate._wq, up._wq), (gate._gbuf, up._gbuf)):
+            if a.shape != b.shape or b.data_ptr() != a.data_ptr() + a.nbytes or not a.is_contiguous():
+                return None
+        n, h = gate._wq.shape
+        both = [t.as_strided((2 * n, h), (h, 1), t.storage_offset()) for t in (gate._wq, gate._gbuf)]
+        gate._pair = (gate._wq, *both)
+    return gate._pair[1:]
+
+
+def _inner_products(experts: list[nn.Module]) -> list[list[tuple]]:
+    """What the experts' rows are multiplied with before the activation: a list per part (gate and up joined, or each
+    on its own, or only up) of ``(weight, gradient buffer, wrappers)`` per expert."""
+    names = [n for n in ("gate_proj", "up_proj") if hasattr(experts[0], n)]
+    if len(names) == 2:
+        pairs = [_joined(e.gate_proj, e.up_proj) for e in experts]
+        if all(p is not None for p in pairs):
+            return [[(*p, (e.gate_proj, e.up_proj)) for p, e in zip(pairs, experts)]]
+    layers = [[getattr(e, n) for e in experts] for n in names]
+    return [[(_plain_weight(m), getattr(m, "_gbuf", None), (m,)) for m in part] for part in layers]
+
+
+def _grouped_forward(module: nn.Module, experts: list[nn.Module], rows: torch.Tensor, counts: list[int]):
+    """The experts on rows sorted by expert (in the weights' dtype): ``(outputs, what the backward needs)``. The values
+    are those of :func:`_expert_mlp` per expert, the activation runs on many experts' rows at once."""
+    inner = _inner_products(experts)
+    gated = hasattr(experts[0], "gate_proj")
+    down = [_plain_weight(e.down_proj) for e in experts]
+    parts = []
+    for products in inner:
+        out = rows.new_empty(rows.shape[0], products[0][0].shape[0])
+        for xe, oe, (w, _, _) in zip(rows.split(counts), out.split(counts), products):
+            torch.mm(xe, w.t(), out=oe)
+        parts.append(out)
+    # whole experts, MID_ROWS rows or more at a time
+    chunks, first, n_rows, start = [], 0, 0, 0
+    for k, c in enumerate(counts):
+        n_rows += c
+        if n_rows >= MID_ROWS or k == len(counts) - 1:
+            chunks.append((first, k + 1, start, start + n_rows))
+            first, start, n_rows = k + 1, start + n_rows, 0
+    y = rows.new_empty(rows.shape[0], down[0].shape[0])
+    for a, b, lo, hi in chunks:
+        mid = _experts_mid(module, [p[lo:hi] for p in parts], gated).to(rows.dtype)
+        sizes = counts[a:b]
+        for me, ye, w in zip(mid.split(sizes), y[lo:hi].split(sizes), down[a:b]):
+            torch.mm(me, w.t(), out=ye)
+    return y, (rows, parts, (module, experts, counts, inner, chunks, gated))
+
+
+def _grouped_backward(saved, gy: torch.Tensor) -> torch.Tensor:
+    """The gradient of the rows; the weights' is added to the wrappers. The activation is recomputed."""
+    rows, parts, (module, experts, counts, inner, chunks, gated) = saved
+    gx = torch.zeros_like(rows) if len(inner) > 1 else torch.empty_like(rows)
+    for a, b, lo, hi in chunks:
+        sizes = counts[a:b]
+        with torch.enable_grad():
+            leaves = [p[lo:hi].detach().requires_grad_(True) for p in parts]
+            mid = _experts_mid(module, leaves, gated).to(rows.dtype)
+        gmid = torch.empty_like(mid)
+        for e, ge, me, oe in zip(experts[a:b], gy[lo:hi].split(sizes), mid.detach().split(sizes), gmid.split(sizes)):
+            torch.mm(ge, e.down_proj._wq, out=oe)
+            _accumulate((e.down_proj,), e.down_proj._gbuf, ge, me)
+        for products, g in zip(inner, torch.autograd.grad(mid, leaves, gmid)):
+            pieces = zip(g.split(sizes), rows[lo:hi].split(sizes), gx[lo:hi].split(sizes))
+            for (w, gbuf, wrappers), (ge, xe, oe) in zip(products[a:b], pieces):
+                if len(inner) > 1:
+                    torch.addmm(oe, ge, w, out=oe)
+                else:
+                    torch.mm(ge, w, out=oe)
+                _accumulate(wrappers, gbuf, ge, xe)
+    return gx
 
 
 class _GroupedExperts(torch.autograd.Function):
-    """All of a rank's experts on rows sorted by expert, as one node of the graph.
-
-    The values are those of :func:`_expert_mlp` per expert. The activation runs on many experts' rows at once and
-    autograd sees one function instead of ~10 per expert, which is what the launches of a step were spent on. Kept
-    for the backward are the inputs and the outputs of up_proj (and gate_proj); the activation is recomputed.
-    ``anchor`` makes autograd call the backward when ``x`` needs no gradient.
-    """
+    """All of a rank's experts on rows sorted by expert, as one node of the graph, where autograd would see ~10 per
+    expert. ``anchor`` makes autograd call the backward when ``x`` needs no gradient."""
 
     @staticmethod
     def forward(ctx, x, anchor, module, experts, counts):
-        inner = [n for n in ("gate_proj", "up_proj") if hasattr(experts[0], n)]
-        weights = {n: [_plain_weight(getattr(e, n)) for e in experts] for n in inner + ["down_proj"]}
-        dtype = weights["down_proj"][0].dtype
-        rows = x.to(dtype)
-        parts = []
-        for n in inner:
-            out = rows.new_empty(rows.shape[0], weights[n][0].shape[0])
-            for xe, oe, w in zip(rows.split(counts), out.split(counts), weights[n]):
-                torch.mm(xe, w.t(), out=oe)
-            parts.append(out)
-        # whole experts, MID_ROWS rows or more at a time
-        chunks, first, n_rows, start = [], 0, 0, 0
-        for k, c in enumerate(counts):
-            n_rows += c
-            if n_rows >= MID_ROWS or k == len(counts) - 1:
-                chunks.append((first, k + 1, start, start + n_rows))
-                first, start, n_rows = k + 1, start + n_rows, 0
-        y = rows.new_empty(rows.shape[0], weights["down_proj"][0].shape[0])
-        for a, b, lo, hi in chunks:
-            mid = _experts_mid(module, [p[lo:hi] for p in parts]).to(dtype)
-            sizes = counts[a:b]
-            for me, ye, w in zip(mid.split(sizes), y[lo:hi].split(sizes), weights["down_proj"][a:b]):
-                torch.mm(me, w.t(), out=ye)
+        y, (rows, parts, call) = _grouped_forward(
+            module, experts, x.to(_plain_weight(experts[0].down_proj).dtype), counts
+        )
         ctx.save_for_backward(rows, *parts)
-        ctx.call = (module, experts, counts, inner, chunks, x.dtype)
+        ctx.call = (call, x.dtype)
         return y.to(x.dtype)
 
     @staticmethod
     def backward(ctx, gy):
         rows, *parts = ctx.saved_tensors
-        module, experts, counts, inner, chunks, x_dtype = ctx.call
-        gy = gy.to(rows.dtype)
-        gx = torch.zeros_like(rows) if len(inner) > 1 else torch.empty_like(rows)
-        for a, b, lo, hi in chunks:
-            sizes = counts[a:b]
-            with torch.enable_grad():
-                leaves = [p[lo:hi].detach().requires_grad_(True) for p in parts]
-                mid = _experts_mid(module, leaves).to(rows.dtype)
-            gmid = torch.empty_like(mid)
-            for e, ge, me, oe in zip(experts[a:b], gy[lo:hi].split(sizes), mid.detach().split(sizes), gmid.split(sizes)):
-                torch.mm(ge, e.down_proj._wq, out=oe)
-                _accumulate(e.down_proj, ge, me)
-            for n, g in zip(inner, torch.autograd.grad(mid, leaves, gmid)):
-                for e, ge, xe, oe in zip(experts[a:b], g.split(sizes), rows[lo:hi].split(sizes), gx[lo:hi].split(sizes)):
-                    layer = getattr(e, n)
-                    if len(inner) > 1:
-                        oe.add_(ge @ layer._wq)
-                    else:
-                        torch.mm(ge, layer._wq, out=oe)
-                    _accumulate(layer, ge, xe)
+        call, x_dtype = ctx.call
+        gx = _grouped_backward((rows, parts, call), gy.to(rows.dtype))
         return gx.to(x_dtype), None, None, None, None
+
+
+class _BlockExperts:
+    """This rank's experts of a MoE layer for :func:`.expert_exchange.exchange`."""
+
+    def __init__(self, module: nn.Module, local: list[int], dtype: torch.dtype, anchor):
+        self.module, self.local, self.dtype, self.anchor = module, local, dtype, anchor
+
+    def run(self, rows, ids, counts, grad):
+        if not ids:
+            return rows.new_empty(0, rows.shape[1]), (rows, None, None)
+        return _grouped_forward(self.module, [getattr(self.module, str(self.local[i])) for i in ids], rows, counts)
+
+    def run_backward(self, saved, gy):
+        return _grouped_backward(saved, gy) if saved[2] is not None else saved[0]
+
+
+def _block_experts(module: nn.Module, plan: EPPlan) -> _BlockExperts | None:
+    """The rank's experts when all of them are plain matrix products (the same answer on every rank), else ``None``."""
+    layers = [m for e in plan.local for n, m in _projections(getattr(module, str(e)))]
+    if not layers or not _groupable(layers):
+        return None
+    anchor = layers[0].weight_param() if getattr(layers[0], "_cached", False) else None
+    return _BlockExperts(module, plan.local, _plain_weight(layers[0]).dtype, anchor)
+
+
+def _groupable(layers: list[nn.Module]) -> bool:
+    cached = [getattr(layer, "_cached", False) for layer in layers]
+    if any(cached) != all(cached):
+        return False
+    weights = [_plain_weight(layer) for layer in layers]
+    return all(w is not None for w in weights) and len({w.dtype for w in weights}) == 1
 
 
 def _grouped_experts(module: nn.Module, experts: list[nn.Module], xs: torch.Tensor, counts: list[int]):
     """:class:`_GroupedExperts` on the rows, or ``None`` when a projection is more than a matrix product."""
     layers = [getattr(e, n) for e in experts for n in ("gate_proj", "up_proj", "down_proj") if hasattr(e, n)]
-    cached = [getattr(layer, "_cached", False) for layer in layers]
-    if any(cached) != all(cached) or any(_plain_weight(layer) is None for layer in layers):
+    if not _groupable(layers):
         return None
-    if len({layer._wq.dtype if c else layer.weight.dtype for layer, c in zip(layers, cached)}) > 1:
-        return None
-    anchor = layers[0].weight_param() if cached[0] else None
+    anchor = layers[0].weight_param() if getattr(layers[0], "_cached", False) else None
     return _GroupedExperts.apply(xs, anchor, module, experts, counts)
 
 
@@ -272,6 +349,13 @@ def ep_experts_forward(
     wts = top_k_weights.reshape(-1, top_k_weights.size(-1))
     num_tokens, top_k = idx.shape
     device = hs.device
+
+    experts = _block_experts(module, plan)
+    if experts is not None:  # one row per token and rank
+        route = make_route(idx, plan.owners)
+        plan.tokens_sent += sum(route.send)
+        plan.tokens_computed += route.pairs
+        return exchange(hs, wts, route, experts, experts.anchor, part_dtype=experts.dtype).view(shape)
 
     eid = idx.reshape(-1).to(torch.int64)
     own = plan.owner_on(device).index_select(0, eid)

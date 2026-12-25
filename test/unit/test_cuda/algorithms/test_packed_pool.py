@@ -195,7 +195,8 @@ def test_collection_through_pool_files_matches_ram(tmp_path, monkeypatch, join, 
         in_files = {bool(slot.store) for slot in pool}
         assert in_files == ({False} if not directory else {True, False} if ram else {True})
         runner = BlockForwardRunner(batch_size=1, device="cuda", cache_device="cpu", enable_torch_compile=False)
-        runner.row_packs = [list(range(i, i + 3)) for i in range(0, len(rows), 3)] if join else None
+        order = sorted(range(len(rows)), key=lambda i: lengths[i])  # joined rows come in any order
+        runner.row_packs = [order[i : i + 3] for i in range(0, len(rows), 3)] if join else None
         for _ in range(3):  # each pass reads what the one before wrote
             runner.in_place_next = in_place
             result = runner.forward(block, pool, {})
@@ -205,6 +206,11 @@ def test_collection_through_pool_files_matches_ram(tmp_path, monkeypatch, join, 
     for want, *others in zip(*out):
         for got in others:
             assert torch.equal(want.codes, got.codes) and torch.equal(want.scale, got.scale)
+    for row, want in zip(rows, out[0]):  # every sample's own result, in its own place
+        single = P.PackedActivation.from_tensor(row)
+        for _ in range(3):
+            single = P.PackedActivation.from_tensor(block(single.to("cuda")).detach())
+        assert torch.equal(single.codes.cpu(), want.codes.cpu())
     live = P.PLACEMENT.ram_live
     del out, pool, result, arena, want, others, got, runner
     assert P.PLACEMENT.ram_live < live or not in_place  # the RAM goes back to the budget with the last slot of a chunk

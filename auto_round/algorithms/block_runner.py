@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import os
 import uuid
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -273,6 +274,8 @@ class BlockForwardRunner:
         self.shared_cache_keys = shared_cache_keys
         self.output_config = output_config if output_config is not None else ["hidden_states"]
         self.enable_torch_compile = enable_torch_compile
+        self.token_pack = None  # Block-AP: leaves the padding of the samples in a forward out of its products
+        self._samples = None
         self.parallel_execution = parallel_execution
         self.shared_cache_selector = shared_cache_selector
         self.last_output_dict = None
@@ -537,7 +540,11 @@ class BlockForwardRunner:
 
         compress = pool_compression() is not None
         self.last_output_dict = None
-        outputs, arena = [], None
+        outputs, arena = [None] * n, None  # by sample: joined rows come in any order
+        left = {}  # the shape of every output still to come (a block's output has its input's shape)
+        if joined is not None:
+            left = {i: tuple(t.shape[:-1]) for i, t in enumerate(inputs)}
+        taken = 0
         staged = stage(0)
         for c, idx in enumerate(chunks):
             x, event = staged
@@ -549,6 +556,7 @@ class BlockForwardRunner:
             batch_others = self._joined_others(
                 block, inputs, input_others, torch.tensor(idx, dtype=torch.long), lengths
             )
+            self._samples = idx if joined is None else None
             raw_output = self._forward_one_batch(block, x, batch_others, eager=eager)
             if c == 0 and self._get_output_dict(raw_output, block):
                 main.synchronize()
@@ -559,8 +567,9 @@ class BlockForwardRunner:
             d2h_stream.wait_event(done)
             with torch.cuda.stream(d2h_stream):
                 to_files = []
-                for piece in self.split_outputs(output) if joined is None else output.split(lengths, dim=1):
-                    src = inputs[len(outputs)]
+                pieces = self.split_outputs(output) if joined is None else output.split(lengths, dim=1)
+                for i, piece in zip(idx, pieces):
+                    src = inputs[i]
                     if compress and piece.dtype == torch.float32 and src.dtype in (torch.bfloat16, torch.float16):
                         # a trained block can hand back fp32 hidden states for bf16 inputs (the reference chain stays
                         # bf16); keep the pool in the input's dtype so it packs to int8 instead of a 4x larger fp32
@@ -594,14 +603,14 @@ class BlockForwardRunner:
                                     f32[:10],
                                     inputs[0].dtype,
                                 )
-                            arena = (PackedArena if pack else _PinnedArena)(piece, n - len(outputs))
-                            if any(tuple(inputs[i].shape) != tuple(piece.shape) for i in range(len(outputs), n)):
+                            arena = (PackedArena if pack else _PinnedArena)(piece, n - taken)
+                            rest = left.values() if joined is not None else [t.shape[:-1] for t in inputs[taken:]]
+                            if any(tuple(s) != tuple(piece.shape[:-1]) for s in rest):
                                 # rows of different lengths (dynamic calibration): one arena carves every
                                 # remaining output out of shared chunks, sized from the inputs' shapes
                                 # (a block's output has its input's shape); per shape it would take a chunk each
                                 arena.remaining_bytes = sum(
-                                    arena.bytes_for(tuple(inputs[i].shape[:-1]) + tuple(piece.shape[-1:]))
-                                    for i in range(len(outputs), n)
+                                    arena.bytes_for(tuple(s) + tuple(piece.shape[-1:])) for s in rest
                                 )
                         dst = arena.take(piece.shape)
                     if io is not None and getattr(dst, "store", None):
@@ -609,14 +618,16 @@ class BlockForwardRunner:
                     else:
                         dst.copy_(piece, non_blocking=True)
                     piece.record_stream(d2h_stream)
-                    outputs.append(dst)
+                    outputs[i] = dst
+                    taken += 1
+                    left.pop(i, None)
                 if to_files:
                     io.write([p for p, _ in to_files], [d for _, d in to_files], d2h_stream)
             del raw_output, output, x
         main.synchronize()
         d2h_stream.synchronize()
-        if len(outputs) != n:
-            raise RuntimeError(f"pipelined collection produced {len(outputs)} outputs for {n} samples")
+        if taken != n or any(o is None for o in outputs):
+            raise RuntimeError(f"pipelined collection produced {taken} outputs for {n} samples")
         if compress:
             PLACEMENT.report()
         return outputs
@@ -631,6 +642,7 @@ class BlockForwardRunner:
         if not isinstance(indices, torch.Tensor):
             indices = torch.tensor(indices, dtype=torch.long)
         batch_others = self._joined_others(block, inputs, input_others, indices, row_lengths)
+        self._samples = indices.tolist() if row_lengths is None else None
         raw_output = self._forward_one_batch(block, hidden_states, batch_others)
         if self.parallel_execution is not None and self.parallel_execution.is_tp:
             raw_output = self.parallel_execution.replicated(raw_output)
@@ -639,13 +651,17 @@ class BlockForwardRunner:
 
     def _joined_others(self, block, inputs, input_others, indices, row_lengths) -> dict:
         """The kwargs of a forward; for joined samples those of the first one plus ``row_lengths``, and, for a block
-        that declares ``needs_row_kwargs``, those of every sample as ``row_kwargs``."""
+        that declares ``needs_row_kwargs``, those of every sample as ``row_kwargs`` (through its
+        ``prepare_row_kwargs(kwargs, length)``, if it has one)."""
         if row_lengths is None:
             return self._select_batch(inputs, input_others, indices, gather_inputs=False)[1]
         every = len(indices) if getattr(block, "needs_row_kwargs", False) else 1
         rows = [
             self._select_batch(inputs, input_others, indices[j : j + 1], gather_inputs=False)[1] for j in range(every)
         ]
+        prepare = getattr(block, "prepare_row_kwargs", None)
+        if prepare is not None:
+            rows = [prepare(kwargs, length) for kwargs, length in zip(rows, row_lengths)]
         others = {**rows[0], "row_lengths": list(row_lengths)}
         if getattr(block, "needs_row_kwargs", False):
             others["row_kwargs"] = rows
@@ -737,15 +753,19 @@ class BlockForwardRunner:
             hidden_states = hidden_states.to(fwd_device)
         batch_others = to_device(batch_others, fwd_device)
         forward_fn = self._eager_block_forward if eager else self.block_forward
-        return forward_fn(
-            block,
-            hidden_states,
-            batch_others,
-            self.amp,
-            self.amp_dtype,
-            fwd_device,
-            None,
-        )
+        # an object that prepares the forward for the samples in it (Block-AP: which of their tokens are padding)
+        samples, self._samples = self.__dict__.get("_samples"), None
+        pack = self.__dict__.get("token_pack")
+        with nullcontext() if pack is None or samples is None else pack.forward(samples, hidden_states):
+            return forward_fn(
+                block,
+                hidden_states,
+                batch_others,
+                self.amp,
+                self.amp_dtype,
+                fwd_device,
+                None,
+            )
 
     def _count_samples(self, inputs: Any) -> int:
         if isinstance(inputs, dict):

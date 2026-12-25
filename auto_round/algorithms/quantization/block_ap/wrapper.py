@@ -152,6 +152,8 @@ class WrapperLinearBlockAP(torch.nn.Module):
         self._grad_ready_hook = None  # called once the step's weight gradient is final (data parallel)
         self._pending_bwd = 0  # graph uses of the cached weight whose backward has not run yet
         self._released = None  # (shape, dtype, device) of the original weight after release_orig_weight()
+        self._pair = None  # an expert's gate_proj: gate and up as one matrix (expert_parallel._joined)
+        self._tokens = None  # (the tokens of the next forward that are not padding, its shape) (token_pack.TokenPack)
 
     @torch.no_grad()
     def _init_from(self, init_source, orig_layer):
@@ -273,7 +275,7 @@ class WrapperLinearBlockAP(torch.nn.Module):
 
     def disable_cache(self) -> None:
         self._cached = False
-        self._wq = self._gbuf = None
+        self._wq = self._gbuf = self._pair = None
         self._grad_ready_hook = None
 
     def _kernel_args(self, scale, zero_point):

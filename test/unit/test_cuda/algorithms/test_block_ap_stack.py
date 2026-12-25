@@ -13,6 +13,7 @@
 # limitations under the License.
 """Expert stacks, grouped experts and joined rows of Block-AP against the per-expert, per-row computation."""
 
+from contextlib import contextmanager
 from test.mistral5_helpers import tiny_config
 
 import pytest
@@ -99,8 +100,44 @@ def test_grouped_experts_match_the_loop(gate, monkeypatch):
         torch.testing.assert_close(got[1], want[1], rtol=2e-2 if gate else 0, atol=1e-3 if gate else 0)
     for a, b in zip(loop.wrappers(), grouped.wrappers()):
         assert a._accum_fresh == b._accum_fresh
-        if not a._accum_fresh:
-            torch.testing.assert_close(b._gbuf, a._gbuf, rtol=0, atol=0)
+        if not a._accum_fresh:  # with a gate, the fused activation's gradient is rounded once, autograd's per operation
+            torch.testing.assert_close(b._gbuf, a._gbuf, rtol=0, atol=2e-2 * float(a._gbuf.abs().max()) if gate else 0)
+
+
+def test_fused_glu_matches_torch():
+    from auto_round.algorithms.quantization.block_ap.kernels import silu_glu
+
+    g = torch.cat([torch.linspace(-60, 60, 4001), 3 * torch.randn(9000)]).to(DEV, torch.bfloat16)
+    u = torch.randn_like(g)
+    gate, up = g.clone().requires_grad_(True), u.clone().requires_grad_(True)
+    y = silu_glu(gate, up)
+    same = (y == nn.functional.silu(g) * u).float().mean()
+    assert float(same) > 0.999  # exp's last bit
+    d = torch.randn_like(y)
+    y.backward(d)
+    a, b = g.double().requires_grad_(True), u.double().requires_grad_(True)
+    (nn.functional.silu(a) * b).backward(d.double())
+    for got, want in ((gate.grad, a.grad), (up.grad, b.grad)):
+        torch.testing.assert_close(got.double(), want, rtol=5e-3, atol=1e-6)
+
+
+def test_exchange_kernels_match_torch():
+    from auto_round.algorithms.quantization.block_ap import expert_exchange as ex
+
+    gen = torch.Generator(DEV).manual_seed(0)
+    y = torch.randn(50, 100, device=DEV, generator=gen).to(torch.bfloat16)
+    at = torch.randint(-1, 50, (33, 4), device=DEV, generator=gen, dtype=torch.int32)
+    w = torch.rand(33, 4, device=DEV, generator=gen)
+    row, g = torch.randint(0, 33, (50,), device=DEV, generator=gen, dtype=torch.int32), torch.randn(33, 100, device=DEV)
+    g = g.to(torch.bfloat16)
+    for weights in (None, w):
+        for dtype in (torch.float32, torch.bfloat16):
+            cpu = ex.fold(y.cpu(), at.cpu(), None if weights is None else w.cpu(), dtype)
+            rtol = 1e-6 if dtype == torch.float32 else 5e-3
+            torch.testing.assert_close(ex.fold(y, at, weights, dtype).cpu(), cpu, rtol=rtol, atol=1e-5)
+    got, want = ex._spread(g, row, w.view(-1)[:50], y), ex._spread(g.cpu(), row.cpu(), w.view(-1)[:50].cpu(), y.cpu())
+    torch.testing.assert_close(got[0].cpu(), want[0], rtol=0, atol=0)
+    torch.testing.assert_close(got[1].cpu(), want[1], rtol=1e-5, atol=1e-4)
 
 
 def test_grouped_experts_without_gradient_on_plain_linears():
@@ -115,6 +152,71 @@ def test_grouped_experts_without_gradient_on_plain_linears():
         got = ep._local_experts(module, x, eid, plan)
     want = torch.stack([ep._expert_mlp(module, getattr(module, str(int(e))), r[None])[0] for r, e in zip(x, eid)])
     torch.testing.assert_close(got.float(), want.detach().float(), rtol=2e-2, atol=2e-3)
+
+
+@pytest.mark.parametrize("states", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("kw", [{}, {"bits": 4, "sym": False}, {"bits": 2, "sym": False}])
+@pytest.mark.parametrize("train_zero", [True, False])
+def test_one_pass_step_matches_separate_passes(kw, states, train_zero):
+    """``unit_step`` against ``backward_qdq``, the AdamW step and ``refresh``; an expert without rows stays as it is."""
+    if kw.get("sym", True) and not train_zero:
+        pytest.skip("no zero point")
+    runs = []
+    for one_pass in (False, True):
+        torch.manual_seed(0)
+        module = _Experts(gate=True, **kw)
+        single = _wrapper(H, I, **kw)
+        units = stack_wrappers(module.wrappers(), 3) + [single]
+        groups = [
+            {"params": [u.scale_param() for u in units], "lr": 3e-3},
+            {"params": [u.weight_param() for u in units], "lr": 2e-2, "state_dtype": states},
+        ]
+        if not units[0].sym and train_zero:
+            groups.append({"params": [u.zero_point for u in units], "lr": 1e-2, "eps": 1e-8})
+        opt = AdamWStates(groups, eps=1e-15, weight_decay=0.01)
+        for u in units:
+            u.enable_cache()
+            assert opt.takes_unit(u)
+            for p in u.params.values():
+                p.requires_grad_(any(p is q for g in groups for q in g["params"]))
+                for group in groups:  # the states in the same order: their number seeds the rounding noise
+                    if any(p is q for q in group["params"]):
+                        opt._stack_state(group, p, getattr(p, "bap_members", None) or 1)
+        gen = torch.Generator(DEV).manual_seed(5)
+        for step in range(4):
+            for k, w in enumerate(module.wrappers() + [single]):
+                w._accum_fresh = step == 2 and k in (0, 5)
+                w._gbuf.normal_(0, 1e-5, generator=gen)
+            if one_pass:
+                sq = opt.unit_step(units)
+            else:
+                for u in units:
+                    u._accum_fresh = u is single and single._accum_fresh
+                    u.backward_qdq()
+                sq = torch.stack([u.weight_param().bap_grad_sq for u in units]).sum()
+                opt.step()
+                opt.zero_grad(set_to_none=True)
+                for u in units:
+                    u.refresh()
+            for u in units:
+                u.begin_step()
+        runs.append((units, opt, sq))
+    (a, opt_a, sq_a), (b, opt_b, sq_b) = runs
+    torch.testing.assert_close(sq_b, sq_a, rtol=1e-5, atol=0)
+    for x, y in zip(a, b):
+        for name in x.params:
+            # with bf16 states, a last-bit difference may tip a rounding of a moment: a bf16 unit of one step
+            off = (y.params[name] - x.params[name]).abs() - 2e-6 * (1 + x.params[name].abs())
+            assert float(off.max()) < (0 if states == torch.float32 else 1e-3)
+            assert float((off > 0).float().mean()) < 1e-3
+            old, new = opt_a.state.get(x.params[name]), opt_b.state.get(y.params[name])
+            assert (old is None) == (new is None)
+            if old:
+                assert old["step"] == new["step"]
+                for key in ("exp_avg", "exp_avg_sq"):  # a bf16 state may round the other way once in a while
+                    differ = (old[key] - new[key]).abs() > 1e-5 * (old[key].abs() + old[key].abs().mean())
+                    assert float(differ.float().mean()) < (0.02 if old[key].dtype == torch.bfloat16 else 1e-3)
+        assert float((x._wq != y._wq).float().mean()) < 1e-3
 
 
 @pytest.mark.parametrize("kw", [{}, {"bits": 4, "sym": False}, {"mode": "abs"}])
@@ -233,6 +335,29 @@ def test_packs():
         assert all(sum(r[j] for j in pack) <= 8192 for r in by_rank)
 
 
+def test_length_matched_steps():
+    """Three ranks' shards: every step holds about as many tokens on each rank, and a pass takes a row at most once."""
+    import random
+
+    from auto_round.algorithms.quantization.block_ap.quantizer import _LengthMatchedStream, _ShardStream
+
+    rng = random.Random(0)
+    lengths = [[min(4096, int(rng.lognormvariate(6.8, 0.9)) + 16) for _ in range(200)] for _ in range(3)]
+    spread = {}
+    for matched in (True, False):
+        if matched:
+            streams = [_LengthMatchedStream(range(200), n, random.Random(1), 3) for n in lengths]
+        else:
+            streams = [_ShardStream(range(200), random.Random(r)) for r in range(3)]
+        steps = [[s.take(3) for s in streams] for _ in range(66)]
+        for r in range(3):
+            drawn = [i for step in steps for i in step[r]]
+            assert len(set(drawn)) == len(drawn) == 198
+        tokens = [[sum(lengths[r][i] for i in step[r]) for r in range(3)] for step in steps]
+        spread[matched] = sum(max(t) for t in tokens) / (sum(map(sum, tokens)) / 3)
+    assert spread[True] < 1.12 < 1.3 < spread[False]
+
+
 def test_fused_activation_matches_the_graph():
     from auto_round.algorithms.quantization.block_ap import kernels
 
@@ -347,11 +472,28 @@ def _off(a, b):
     return float((a - b).norm() / b.norm())
 
 
+@contextmanager
+def _count_calls(cls, name):
+    """The instances that ``cls`` makes inside the ``with``."""
+    made, original = [], getattr(cls, name)
+
+    def init(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        made.append(self)
+
+    setattr(cls, name, init)
+    try:
+        yield made
+    finally:
+        setattr(cls, name, original)
+
+
 def test_joined_qwen4_rows_match_separate_rows():
     """Every kind of Qwen4-MoE layer, rows on both sides of the indexer's budget, with the kwargs the model passes."""
     from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeTextModel
 
     from auto_round.algorithms.block_runner import BlockForwardRunner
+    from auto_round.modeling import qwen4_moe_rows as R
     from auto_round.modeling.qwen4_moe_rows import enable_row_lengths
 
     torch.manual_seed(0)
@@ -381,8 +523,15 @@ def test_joined_qwen4_rows_match_separate_rows():
         others = {n: [k[n] for k in kwargs] for n in kwargs[0] if kwargs[0][n] is not None}
         assert "position_embeddings" in others and "ple_input_ids" in others
         joined = runner._joined_others(layer, rows, others, torch.arange(len(rows)), lengths)
+        assert all(k["unpadded"] for k in joined["row_kwargs"] if k.get("attention_mask") is not None)
         x = [torch.cat(rows, dim=1).clone().requires_grad_(True), *(r.clone().requires_grad_(True) for r in rows)]
-        got = layer(x[0], **joined)
+        with _count_calls(R._DensePart, "__init__") as parts:
+            got = layer(x[0], **joined)
+        if layer.layer_type != "linear_attention":  # rows without the indexer, and rows whose first queries are dense
+            budget = layer.self_attn.indexer.token_budget + layer.self_attn.indexer.compress_ratio - 1
+            assert [p.whole for p in parts] == [n <= budget for n in lengths]
+            assert {p.whole for p in parts} == {True, False}
+            assert all(p.reach == (0 if p.whole else budget) for p in parts)
         want = torch.cat([layer(r, **k) for r, k in zip(x[1:], kwargs)], dim=1)
         assert _off(got, want) < 1e-4
         weight = torch.randn_like(got)

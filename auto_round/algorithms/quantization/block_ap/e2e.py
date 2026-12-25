@@ -41,6 +41,7 @@ import torch
 import torch.nn.functional as F
 
 from auto_round.algorithms.quantization.block_ap import kernels
+from auto_round.algorithms.quantization.block_ap.kl_kernels import kl_terms
 
 CT_SUFFIXES = (".weight_packed", ".weight_scale", ".weight_zero_point", ".weight_shape", ".weight_g_idx")
 
@@ -242,14 +243,13 @@ class ChunkedKL(torch.autograd.Function):
         wt = weight.t()
         for start in range(0, n, chunk):
             stop = min(n, start + chunk)
-            ls = torch.mm(h_s[start:stop], wt, out_dtype=torch.float32).log_softmax(-1)
-            lt = torch.mm(h_t[start:stop].to(weight.dtype), wt, out_dtype=torch.float32).log_softmax(-1)
-            pt = lt.exp()
-            total += (pt * (lt - ls)).sum()
+            z_s = torch.mm(h_s[start:stop], wt, out_dtype=torch.float32)
+            z_t = torch.mm(h_t[start:stop].to(weight.dtype), wt, out_dtype=torch.float32)
+            kl, g = kl_terms(z_s, z_t, n, weight.dtype, need_grad)
+            total += kl
             if need_grad:
-                g = ls.exp_().sub_(pt).div_(n)  # in place: q - p, scaled for the mean
-                grad[start:stop] = (g.to(weight.dtype) @ weight).to(grad.dtype)
-            del ls, lt, pt
+                grad[start:stop] = (g @ weight).to(grad.dtype)
+            del z_s, z_t, g
         ctx.save_for_backward(grad)
         return total / n
 

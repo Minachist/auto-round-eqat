@@ -40,7 +40,7 @@ class _Experts(nn.Module):
             self.add_module(str(e), c)
 
 
-def _data(rank, n):
+def _data(rank, n):  # the routing weights depend on nothing here; their gradient is checked too
     g = torch.Generator().manual_seed(100 + rank)
     hs = torch.randn(n, H, generator=g, dtype=torch.float64)
     # skew the routing so experts get different loads, and one rank routes nothing to expert 5
@@ -55,7 +55,21 @@ def _data(rank, n):
 SIZES = [7, 0, 5]  # rank 1 has no tokens at all
 
 
-def _worker(rank, init_file, out_file):
+class _Cached(nn.Module):
+    """A linear as Block-AP's cached wrapper presents it: a matrix product with a gradient buffer of its own."""
+
+    _cached, _pair = True, None
+
+    def __init__(self, layer):
+        super().__init__()
+        self.orig_layer, self._wq = layer, layer.weight.detach().clone()
+        self._gbuf, self._accum_fresh = torch.zeros_like(self._wq), True
+
+    def weight_param(self):
+        return self.orig_layer.weight
+
+
+def _worker(rank, init_file, out_file, cached=False):
     from auto_round.algorithms.quantization.block_ap import expert_parallel as ep
 
     dist.init_process_group("gloo", init_method=f"file://{init_file}", rank=rank, world_size=WORLD)
@@ -63,36 +77,59 @@ def _worker(rank, init_file, out_file):
     mod = _Experts().double()
     plan = ep.EPPlan(owner=ep.round_robin_owner(E, WORLD), rank=rank, world=WORLD)
     ep.attach(mod, plan)
+    if cached:  # one row per token and rank
+
+        def accumulate(layers, gbuf, gy, x):
+            gbuf.add_(gy.t() @ x)
+            for layer in layers:
+                layer._accum_fresh = False
+
+        ep._accumulate = accumulate
+        for e in plan.local:
+            expert = getattr(mod, str(e))
+            for name, layer in list(expert.named_children()):
+                setattr(expert, name, _Cached(layer))
+    assert (ep._block_experts(mod, plan) is not None) == cached
     hs, idx, w, gout = _data(rank, SIZES[rank])
     hs.requires_grad_(True)
+    w.requires_grad_(True)
     out = ep.ep_experts_forward(mod, hs, idx, w)
     (out * gout).sum().backward()
-    grads = {
-        f"{e}.{n}": None if p.grad is None else p.grad.clone()
-        for e in plan.local
-        for n, p in getattr(mod, str(e)).named_parameters()
-    }
+    if cached:
+        grads = {
+            f"{e}.{n}.weight": None if c._accum_fresh else c._gbuf.clone()
+            for e in plan.local
+            for n, c in getattr(mod, str(e)).named_children()
+        }
+    else:
+        grads = {
+            f"{e}.{n}": None if p.grad is None else p.grad.clone()
+            for e in plan.local
+            for n, p in getattr(mod, str(e)).named_parameters()
+        }
     # no_grad forward (reference / output collection) must also run on every rank
     with torch.no_grad():
         out2 = ep.ep_experts_forward(mod, hs, idx, w)
-    torch.save({"out": out.detach(), "out2": out2, "dx": hs.grad.clone(), "grads": grads}, f"{out_file}.{rank}")
+    result = {"out": out.detach(), "out2": out2, "dx": hs.grad.clone(), "dw": w.grad.clone(), "grads": grads}
+    torch.save(result, f"{out_file}.{rank}")
     dist.destroy_process_group()
 
 
 @pytest.mark.skipif(not dist.is_available(), reason="torch.distributed is not available")
-def test_expert_parallel_matches_loop():
+@pytest.mark.parametrize("cached", [False, True])
+def test_expert_parallel_matches_loop(cached):
     torch.manual_seed(0)
     ref = _Experts().double()
     data = [_data(r, SIZES[r]) for r in range(WORLD)]
     hs = torch.cat([d[0] for d in data]).requires_grad_(True)
     idx = torch.cat([d[1] for d in data])
-    w = torch.cat([d[2] for d in data])
+    w = torch.cat([d[2] for d in data]).requires_grad_(True)
     gout = torch.cat([d[3] for d in data])
     out = linear_loop_experts_forward(ref, hs, idx, w)
     (out * gout).sum().backward()
     with tempfile.TemporaryDirectory() as tmp:
         init_file, out_file = os.path.join(tmp, "init"), os.path.join(tmp, "out")
-        mp.spawn(_worker, args=(init_file, out_file), nprocs=WORLD, join=True)
+        mp.spawn(_worker, args=(init_file, out_file, cached), nprocs=WORLD, join=True)
         got = [torch.load(f"{out_file}.{r}") for r in range(WORLD)]
     start = 0
     for r in range(WORLD):
@@ -100,6 +137,7 @@ def test_expert_parallel_matches_loop():
         torch.testing.assert_close(got[r]["out"], out[start : start + n].detach())
         torch.testing.assert_close(got[r]["out2"], out[start : start + n].detach())
         torch.testing.assert_close(got[r]["dx"], hs.grad[start : start + n])
+        torch.testing.assert_close(got[r]["dw"], w.grad[start : start + n])
         start += n
     seen = set()
     for r in range(WORLD):

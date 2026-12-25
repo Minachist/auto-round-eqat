@@ -138,6 +138,49 @@ if HAS_TRITON:
         tl.store(GX + i, g.to(GX.dtype.element_ty), mask=i < N)
 
     @triton.jit
+    def _glu_kernel(G, U, Y, N, BLOCK: tl.constexpr):
+        i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        g = tl.load(G + i, mask=i < N, other=0.0).to(tl.float32)
+        u = tl.load(U + i, mask=i < N, other=0.0).to(tl.float32)
+        s = (g / (1.0 + tl.exp(-g))).to(G.dtype.element_ty).to(tl.float32)  # rounded as silu's output is
+        tl.store(Y + i, (s * u).to(Y.dtype.element_ty), mask=i < N)
+
+    @triton.jit
+    def _glu_bwd_kernel(G, U, GY, GG, GU, N, BLOCK: tl.constexpr):
+        i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        g = tl.load(G + i, mask=i < N, other=0.0).to(tl.float32)
+        u = tl.load(U + i, mask=i < N, other=0.0).to(tl.float32)
+        d = tl.load(GY + i, mask=i < N, other=0.0).to(tl.float32)
+        p = 1.0 / (1.0 + tl.exp(-g))
+        tl.store(GG + i, (d * u * p * (1.0 + g * (1.0 - p))).to(GG.dtype.element_ty), mask=i < N)
+        tl.store(GU + i, (d * g * p).to(GU.dtype.element_ty), mask=i < N)
+
+    @triton.jit
+    def _glu2_kernel(X, Y, n_rows, I, ROWS: tl.constexpr, COLS: tl.constexpr):
+        """``_glu_kernel`` with the gate and ``up`` side by side in ``X`` [rows, 2 I]."""
+        rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
+        cols = tl.program_id(1) * COLS + tl.arange(0, COLS)
+        m = (rows < n_rows)[:, None] & (cols < I)[None, :]
+        at = rows[:, None] * (2 * I) + cols[None, :]
+        g = tl.load(X + at, mask=m, other=0.0).to(tl.float32)
+        u = tl.load(X + at + I, mask=m, other=0.0).to(tl.float32)
+        s = (g / (1.0 + tl.exp(-g))).to(X.dtype.element_ty).to(tl.float32)
+        tl.store(Y + rows[:, None] * I + cols[None, :], (s * u).to(Y.dtype.element_ty), mask=m)
+
+    @triton.jit
+    def _glu2_bwd_kernel(X, GY, GX, n_rows, I, ROWS: tl.constexpr, COLS: tl.constexpr):
+        rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
+        cols = tl.program_id(1) * COLS + tl.arange(0, COLS)
+        m = (rows < n_rows)[:, None] & (cols < I)[None, :]
+        at = rows[:, None] * (2 * I) + cols[None, :]
+        g = tl.load(X + at, mask=m, other=0.0).to(tl.float32)
+        u = tl.load(X + at + I, mask=m, other=0.0).to(tl.float32)
+        d = tl.load(GY + rows[:, None] * I + cols[None, :], mask=m, other=0.0).to(tl.float32)
+        p = 1.0 / (1.0 + tl.exp(-g))
+        tl.store(GX + at, (d * u * p * (1.0 + g * (1.0 - p))).to(GX.dtype.element_ty), mask=m)
+        tl.store(GX + at + I, (d * g * p).to(GX.dtype.element_ty), mask=m)
+
+    @triton.jit
     def _qdq_bwd_kernel(
         GW,
         W,
@@ -321,6 +364,65 @@ def clamped_relu2(x: torch.Tensor, scale: float) -> torch.Tensor | None:
     return _ClampedReLU2.apply(x, scale)
 
 
+class _GLU(torch.autograd.Function):
+    """``silu(gate) * up`` in one pass each way."""
+
+    @staticmethod
+    def forward(ctx, gate, up):
+        gate, up = gate.contiguous(), up.contiguous()
+        ctx.save_for_backward(gate, up)
+        y = torch.empty_like(up)
+        n = y.numel()
+        _glu_kernel[(triton.cdiv(n, 4096),)](gate, up, y, n, BLOCK=4096, num_warps=4)
+        return y
+
+    @staticmethod
+    def backward(ctx, gy):
+        gate, up = ctx.saved_tensors
+        gg, gu = torch.empty_like(gate), torch.empty_like(up)
+        n = gate.numel()
+        _glu_bwd_kernel[(triton.cdiv(n, 4096),)](gate, up, gy.contiguous(), gg, gu, n, BLOCK=4096, num_warps=4)
+        return gg, gu
+
+
+class _JoinedGLU(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        x = x.contiguous()
+        ctx.save_for_backward(x)
+        n, inner = x.shape[0], x.shape[1] // 2
+        y = torch.empty(n, inner, dtype=x.dtype, device=x.device)
+        cols = min(1024, triton.next_power_of_2(inner))
+        grid = (triton.cdiv(n, 4096 // cols), triton.cdiv(inner, cols))
+        _glu2_kernel[grid](x, y, n, inner, ROWS=4096 // cols, COLS=cols, num_warps=4)
+        return y
+
+    @staticmethod
+    def backward(ctx, gy):
+        (x,) = ctx.saved_tensors
+        gx = torch.empty_like(x)
+        n, inner = gy.shape
+        cols = min(1024, triton.next_power_of_2(inner))
+        grid = (triton.cdiv(n, 4096 // cols), triton.cdiv(inner, cols))
+        _glu2_bwd_kernel[grid](x, gy.contiguous(), gx, n, inner, ROWS=4096 // cols, COLS=cols, num_warps=4)
+        return gx
+
+
+def joined_silu_glu(x: torch.Tensor) -> torch.Tensor:
+    """:func:`silu_glu` of the two halves of ``x`` [rows, 2 I]."""
+    if HAS_TRITON and x.is_cuda and x.dtype == torch.bfloat16 and x.dim() == 2 and x.numel():
+        return _JoinedGLU.apply(x)
+    gate, up = x.chunk(2, dim=-1)
+    return torch.nn.functional.silu(gate) * up
+
+
+def silu_glu(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+    """``silu(gate) * up``: fused on CUDA in bf16, else torch's."""
+    if HAS_TRITON and gate.is_cuda and gate.dtype == up.dtype == torch.bfloat16 and gate.numel():
+        return _GLU.apply(gate, up)
+    return torch.nn.functional.silu(gate) * up
+
+
 # ---------------------------------------------------------------------- torch reference
 def qdq_reference(w, scale, zero, s0, bits, sym, group_size):
     """The wrapper's unfused graph: ``(wq fp32, q)`` with autograd through every input."""
@@ -399,6 +501,8 @@ if HAS_TRITON:
         IP,
         G,
         GS,
+        PER,
+        SKIP,
         CBITS: tl.constexpr,
         BLOCK_O: tl.constexpr,
         BLOCK_K: tl.constexpr,
@@ -420,7 +524,7 @@ if HAS_TRITON:
             byte = tl.load(P + r64 * IP + (col // per)[None, :], mask=m, other=0).to(tl.int32)
             code = (byte >> ((col % per) * CBITS)[None, :]) & mask_v
             w = (code.to(tl.float32) - zo[:, None]) * s[:, None]
-            tl.store(OUT + r64 * I + col[None, :], w.to(OUT.dtype.element_ty), mask=m)
+            tl.store(OUT + (r64 + (r64 // PER) * SKIP) * I + col[None, :], w.to(OUT.dtype.element_ty), mask=m)
 
     @triton.jit
     def _dq_bwd_kernel(
@@ -433,6 +537,8 @@ if HAS_TRITON:
         IP,
         G,
         GS,
+        PER,
+        SKIP,
         CBITS: tl.constexpr,
         BLOCK_O: tl.constexpr,
         BLOCK_K: tl.constexpr,
@@ -454,20 +560,31 @@ if HAS_TRITON:
             byte = tl.load(P + r64 * IP + (col // per)[None, :], mask=m, other=0).to(tl.int32)
             code = (byte >> ((col % per) * CBITS)[None, :]) & mask_v
             d = code.to(tl.float32) - zo[:, None]
-            g = tl.load(GW + r64 * I + col[None, :], mask=m, other=0.0).to(tl.float32)
+            g = tl.load(GW + (r64 + (r64 // PER) * SKIP) * I + col[None, :], mask=m, other=0.0).to(tl.float32)
             acc += tl.sum(tl.where(m, g * d, 0.0), axis=1)
         tl.store(DS + gofs, acc, mask=rmask)
 
 
-def dq_forward(packed, zoff, scale, cbits, group_size, in_features, out_dtype=torch.bfloat16, out=None):
-    """``w = (code - zoff) * scale`` in ``out_dtype`` ([O, in_features])."""
+def _spread_rows(t: torch.Tensor, O: int, rows: tuple[int, int]) -> torch.Tensor:
+    """The rows of ``t`` that a pass over ``O`` rows with ``rows=(per, skip)`` touches."""
+    r = torch.arange(O, device=t.device)
+    return r + r // rows[0] * rows[1]
+
+
+def dq_forward(packed, zoff, scale, cbits, group_size, in_features, out_dtype=torch.bfloat16, out=None, rows=None):
+    """``w = (code - zoff) * scale`` in ``out_dtype`` ([O, in_features]). ``rows=(per, skip)``: ``skip`` rows of ``out``
+    are left out after every ``per`` rows (another projection of the same expert goes there)."""
     O = packed.shape[0]
     G = in_features // group_size
     if out is None:
         out = torch.empty((O, in_features), dtype=out_dtype, device=packed.device)
     if not fused_available(packed.device):
         d = unpack_codes(packed, cbits, in_features).float().view(O, G, group_size) - zoff.float().unsqueeze(-1)
-        return out.copy_((d * scale.unsqueeze(-1)).view(O, in_features))
+        w = (d * scale.unsqueeze(-1)).view(O, in_features)
+        if rows is None:
+            return out.copy_(w)
+        out[_spread_rows(out, O, rows)] = w.to(out.dtype)
+        return out
     block_o, block_k, warps = _launch_cfg(group_size)
     grid = (triton.cdiv(O, block_o), G)
     _dq_fwd_kernel[grid](
@@ -480,6 +597,7 @@ def dq_forward(packed, zoff, scale, cbits, group_size, in_features, out_dtype=to
         packed.shape[1],
         G,
         group_size,
+        *(rows or (O, 0)),
         CBITS=cbits,
         BLOCK_O=block_o,
         BLOCK_K=block_k,
@@ -488,12 +606,14 @@ def dq_forward(packed, zoff, scale, cbits, group_size, in_features, out_dtype=to
     return out
 
 
-def dq_backward(grad_w, packed, zoff, cbits, group_size, in_features):
-    """``dL/dscale[o, g] = sum_{k in g} grad_w[o, k] * (code - zoff)`` (fp32)."""
+def dq_backward(grad_w, packed, zoff, cbits, group_size, in_features, rows=None):
+    """``dL/dscale[o, g] = sum_{k in g} grad_w[o, k] * (code - zoff)`` (fp32); ``rows`` as in :func:`dq_forward`."""
     O = packed.shape[0]
     G = in_features // group_size
     if not fused_available(packed.device):
         d = unpack_codes(packed, cbits, in_features).float().view(O, G, group_size) - zoff.float().unsqueeze(-1)
+        if rows is not None:
+            grad_w = grad_w[_spread_rows(grad_w, O, rows)]
         return (grad_w.float().view(O, G, group_size) * d).sum(-1)
     ds = torch.empty((O, G), dtype=torch.float32, device=packed.device)
     block_o, block_k, warps = _launch_cfg(group_size)
@@ -508,6 +628,7 @@ def dq_backward(grad_w, packed, zoff, cbits, group_size, in_features):
         packed.shape[1],
         G,
         group_size,
+        *(rows or (O, 0)),
         CBITS=cbits,
         BLOCK_O=block_o,
         BLOCK_K=block_k,
@@ -549,6 +670,12 @@ class DequantLinear(torch.autograd.Function):
 
 
 # ------------------------------------------------------------- linear with cached weight
+def _spread_tokens(rows: torch.Tensor, tokens: torch.Tensor, shape) -> torch.Tensor:
+    """``rows`` at the positions ``tokens`` of a batch of ``shape``, zeros elsewhere."""
+    out = rows.new_zeros(shape[:-1].numel(), rows.shape[-1])
+    return out.index_copy_(0, tokens, rows).view(*shape[:-1], rows.shape[-1])
+
+
 class CachedQLinear(torch.autograd.Function):
     """``y = x @ wq.T + b`` with the wrapper's cached fake-quantized weight ``wq``.
 
@@ -562,10 +689,13 @@ class CachedQLinear(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, anchor, wrapper):
         wq = wrapper._wq
+        ctx.wrapper, ctx.tokens, ctx.shape = wrapper, None, x.shape
+        if wrapper._tokens is not None and wrapper._tokens[1] == tuple(x.shape[:-1]):
+            ctx.tokens = wrapper._tokens[0]  # the other tokens are padding (token_pack.py): their outputs are zeros
+            x = x.reshape(-1, x.shape[-1]).index_select(0, ctx.tokens)
         y = torch.nn.functional.linear(x.to(wq.dtype), wq, None)  # pylint: disable=not-callable
         ctx.save_for_backward(x)
-        ctx.wrapper = wrapper
-        return y
+        return y if ctx.tokens is None else _spread_tokens(y, ctx.tokens, ctx.shape)
 
     @staticmethod
     def backward(ctx, gy):
@@ -573,9 +703,13 @@ class CachedQLinear(torch.autograd.Function):
         wrapper = ctx.wrapper
         wq = wrapper._wq
         gy = gy.to(wq.dtype)
+        if ctx.tokens is not None:
+            gy = gy.reshape(-1, gy.shape[-1]).index_select(0, ctx.tokens)
         gx = None
         if ctx.needs_input_grad[0]:
             gx = (gy @ wq).to(x.dtype)
+            if ctx.tokens is not None:
+                gx = _spread_tokens(gx, ctx.tokens, ctx.shape)
         g2 = gy.reshape(-1, gy.shape[-1]).t()
         x2 = x.reshape(-1, x.shape[-1]).to(wq.dtype)
         buf = wrapper._gbuf

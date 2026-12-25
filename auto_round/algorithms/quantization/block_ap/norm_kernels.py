@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Fused RMSNorm for the Qwen3.5 family (one read, one write per pass).
+"""Fused RMSNorm for the Qwen3.5 and Qwen4 families (one read, one write per pass).
 
 The eager modules run each step as its own fp32 kernel (cast, square, mean, rsqrt, two
 multiplies, cast back) and keep fp32 intermediates for the backward pass. These kernels do
@@ -20,7 +20,10 @@ the same arithmetic per row in registers:
 ``Qwen3_5RMSNorm`` (zero-centred weight)
     ``y = (x * r) * (1 + w)`` in fp32, rounded once to the input dtype, ``r = rsqrt(mean(x^2) + eps)``.
 ``Qwen3_5RMSNormGated``
-    ``y = round(round(w * round(x * r)) * silu(z))`` with the eager module's roundings to the input dtype.
+    ``y = round(round(w * round(x * r)) * silu(z))`` with the eager module's roundings to the input dtype
+    (Qwen4: ``sigmoid(z)``).
+``Qwen4MoeTextRMSNorm`` with ``group_size``
+    the first form on each group of ``group_size`` channels, with that group's part of the weight.
 
 The mean is a different summation order than torch's reduction, so a small fraction of the
 outputs differ from eager by one unit in the last place of bf16. The backward passes
@@ -49,7 +52,22 @@ except Exception:  # pragma: no cover
 if HAS_TRITON:
 
     @triton.jit
-    def _rms_fwd_kernel(X, W, Y, R, sx, sy, n_rows, N, eps, offset, ROWS: tl.constexpr, BLOCK: tl.constexpr):
+    def _rms_fwd_kernel(
+        X,
+        W,
+        Y,
+        R,
+        sx,
+        sy,
+        n_rows,
+        N,
+        eps,
+        offset,
+        groups,
+        GROUPED: tl.constexpr,
+        ROWS: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
         rows = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
         cols = tl.arange(0, BLOCK)
         rmask = rows < n_rows
@@ -58,8 +76,11 @@ if HAS_TRITON:
         r64 = rows.to(tl.int64)[:, None]
         x = tl.load(X + r64 * sx + cols[None, :], mask=m, other=0.0).to(tl.float32)
         r = 1.0 / tl.sqrt(tl.sum(x * x, axis=1) / N + eps)
-        w = tl.load(W + cols, mask=cmask, other=0.0).to(tl.float32) + offset
-        y = (x * r[:, None]) * w[None, :]
+        if GROUPED:
+            at = W + (rows % groups)[:, None] * N + cols[None, :]
+            y = (x * r[:, None]) * (tl.load(at, mask=m, other=0.0).to(tl.float32) + offset)
+        else:
+            y = (x * r[:, None]) * (tl.load(W + cols, mask=cmask, other=0.0).to(tl.float32) + offset)[None, :]
         tl.store(Y + r64 * sy + cols[None, :], y.to(Y.dtype.element_ty), mask=m)
         tl.store(R + rows, r, mask=rmask)
 
@@ -78,6 +99,7 @@ if HAS_TRITON:
         N,
         offset,
         rows_per_prog,
+        groups,
         COMPUTE_DW: tl.constexpr,
         ROWS: tl.constexpr,
         BLOCK: tl.constexpr,
@@ -85,10 +107,11 @@ if HAS_TRITON:
         pid = tl.program_id(0)
         cols = tl.arange(0, BLOCK)
         cmask = cols < N
-        w = tl.load(W + cols, mask=cmask, other=0.0).to(tl.float32) + offset
+        group = pid % groups  # a program takes the rows of one group: every ``groups``-th
+        w = tl.load(W + group * N + cols, mask=cmask, other=0.0).to(tl.float32) + offset
         dw = tl.zeros((BLOCK,), dtype=tl.float32)
         for start in range(0, rows_per_prog, ROWS):
-            rows = pid * rows_per_prog + start + tl.arange(0, ROWS)
+            rows = ((pid // groups) * rows_per_prog + start + tl.arange(0, ROWS)) * groups + group
             rmask = rows < n_rows
             m = rmask[:, None] & cmask[None, :]
             r64 = rows.to(tl.int64)[:, None]
@@ -107,7 +130,21 @@ if HAS_TRITON:
 
     @triton.jit
     def _grms_fwd_kernel(
-        X, Z, W, Y, R, sx, sz, sy, n_rows, N, eps, ROUND_A: tl.constexpr, ROWS: tl.constexpr, BLOCK: tl.constexpr
+        X,
+        Z,
+        W,
+        Y,
+        R,
+        sx,
+        sz,
+        sy,
+        n_rows,
+        N,
+        eps,
+        ROUND_A: tl.constexpr,
+        SILU: tl.constexpr,
+        ROWS: tl.constexpr,
+        BLOCK: tl.constexpr,
     ):
         rows = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
         cols = tl.arange(0, BLOCK)
@@ -123,7 +160,10 @@ if HAS_TRITON:
         if ROUND_A:
             a = a.to(Y.dtype.element_ty).to(tl.float32)
         z = tl.load(Z + r64 * sz + cols[None, :], mask=m, other=0.0).to(tl.float32)
-        y = a * (z / (1.0 + tl.exp(-z)))
+        if SILU:
+            y = a * (z / (1.0 + tl.exp(-z)))
+        else:
+            y = a * (1.0 / (1.0 + tl.exp(-z)))
         tl.store(Y + r64 * sy + cols[None, :], y.to(Y.dtype.element_ty), mask=m)
         tl.store(R + rows, r, mask=rmask)
 
@@ -146,6 +186,7 @@ if HAS_TRITON:
         N,
         rows_per_prog,
         ROUND_A: tl.constexpr,
+        SILU: tl.constexpr,
         COMPUTE_DW: tl.constexpr,
         ROWS: tl.constexpr,
         BLOCK: tl.constexpr,
@@ -170,13 +211,19 @@ if HAS_TRITON:
             if ROUND_A:
                 a = a.to(DX.dtype.element_ty).to(tl.float32)
             sig = 1.0 / (1.0 + tl.exp(-z))
-            da = dy * (z * sig)
+            if SILU:
+                act = z * sig
+                slope = sig * (1.0 + z * (1.0 - sig))
+            else:
+                act = sig
+                slope = sig * (1.0 - sig)
+            da = dy * act
             if ROUND_A:
                 da = da.to(DX.dtype.element_ty).to(tl.float32)
             dn = (da * w[None, :]).to(DX.dtype.element_ty).to(tl.float32)
             c = tl.sum(dn * xhat, axis=1) / N
             dx = r[:, None] * (dn - xhat * c[:, None])
-            dz = dy * a * (sig * (1.0 + z * (1.0 - sig)))
+            dz = dy * a * slope
             tl.store(DX + r64 * sdx + cols[None, :], dx.to(DX.dtype.element_ty), mask=m)
             tl.store(DZ + r64 * sdz + cols[None, :], dz.to(DZ.dtype.element_ty), mask=m)
             if COMPUTE_DW:
@@ -211,8 +258,8 @@ def _bwd_grid(n_rows: int, rows: int, device) -> tuple[int, int]:
 
 class _RMSNormFn(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, weight, eps, offset):
-        n = x.shape[-1]
+    def forward(ctx, x, weight, eps, offset, groups):
+        n = x.shape[-1] // groups
         x2 = _rows(x, n)
         y = torch.empty((x2.shape[0], n), dtype=x.dtype, device=x.device)
         r = torch.empty(x2.shape[0], dtype=torch.float32, device=x.device)
@@ -229,12 +276,14 @@ class _RMSNormFn(torch.autograd.Function):
             n,
             float(eps),
             float(offset),
+            groups,
+            GROUPED=groups > 1,
             ROWS=rows,
             BLOCK=block,
             num_warps=warps,
         )
         ctx.save_for_backward(x2, weight, r)
-        ctx.offset, ctx.shape = float(offset), x.shape
+        ctx.offset, ctx.shape, ctx.groups = float(offset), x.shape, groups
         return y.view(x.shape)
 
     @staticmethod
@@ -244,7 +293,8 @@ class _RMSNormFn(torch.autograd.Function):
         dy2 = _rows(dy, n)
         dx = torch.empty((x2.shape[0], n), dtype=x2.dtype, device=x2.device)
         block, rows, warps = _cfg(n)
-        progs, per = _bwd_grid(x2.shape[0], rows, x2.device)
+        progs, per = _bwd_grid(x2.shape[0] // ctx.groups, rows, x2.device)
+        progs *= ctx.groups
         want_dw = ctx.needs_input_grad[1]
         dw = torch.empty((progs, n), dtype=torch.float32, device=x2.device) if want_dw else r
         _rms_bwd_kernel[(progs,)](
@@ -261,18 +311,19 @@ class _RMSNormFn(torch.autograd.Function):
             n,
             ctx.offset,
             per,
+            ctx.groups,
             COMPUTE_DW=want_dw,
             ROWS=rows,
             BLOCK=block,
             num_warps=warps,
         )
-        gw = dw.sum(0).to(weight.dtype) if want_dw else None
-        return dx.view(ctx.shape), gw, None, None
+        gw = dw.view(-1, ctx.groups * n).sum(0).to(weight.dtype) if want_dw else None
+        return dx.view(ctx.shape), gw, None, None, None
 
 
 class _GatedRMSNormFn(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, z, weight, eps):
+    def forward(ctx, x, z, weight, eps, silu):
         n = x.shape[-1]
         x2, z2 = _rows(x, n), _rows(z, n)
         y = torch.empty((x2.shape[0], n), dtype=x.dtype, device=x.device)
@@ -293,12 +344,13 @@ class _GatedRMSNormFn(torch.autograd.Function):
             n,
             float(eps),
             ROUND_A=round_a,
+            SILU=silu,
             ROWS=rows,
             BLOCK=block,
             num_warps=warps,
         )
         ctx.save_for_backward(x2, z2, weight, r)
-        ctx.round_a, ctx.xshape, ctx.zshape, ctx.zdtype = round_a, x.shape, z.shape, z.dtype
+        ctx.round_a, ctx.silu, ctx.xshape, ctx.zshape, ctx.zdtype = round_a, silu, x.shape, z.shape, z.dtype
         return y.view(x.shape)
 
     @staticmethod
@@ -330,23 +382,25 @@ class _GatedRMSNormFn(torch.autograd.Function):
             n,
             per,
             ROUND_A=ctx.round_a,
+            SILU=ctx.silu,
             COMPUTE_DW=want_dw,
             ROWS=rows,
             BLOCK=block,
             num_warps=warps,
         )
         gw = dw.sum(0).to(weight.dtype) if want_dw else None
-        return dx.view(ctx.xshape), dz.view(ctx.zshape), gw, None
+        return dx.view(ctx.xshape), dz.view(ctx.zshape), gw, None, None
 
 
-def rms_norm(x, weight, eps, offset=1.0):
-    """``(x * rsqrt(mean(x^2) + eps)) * (offset + weight)`` in fp32, in the dtype of ``x``."""
-    return _RMSNormFn.apply(x, weight, eps, offset)
+def rms_norm(x, weight, eps, offset=1.0, groups=1):
+    """``(x * rsqrt(mean(x^2) + eps)) * (offset + weight)`` in fp32, in the dtype of ``x``; the mean is over each of
+    ``groups`` equal parts of the channels."""
+    return _RMSNormFn.apply(x, weight, eps, offset, groups)
 
 
-def gated_rms_norm(x, z, weight, eps):
-    """The eager ``Qwen3_5RMSNormGated`` (norm before the silu gate)."""
-    return _GatedRMSNormFn.apply(x, z, weight, eps)
+def gated_rms_norm(x, z, weight, eps, activation="silu"):
+    """The eager ``Qwen3_5RMSNormGated`` (norm before the gate, ``silu`` or ``sigmoid``)."""
+    return _GatedRMSNormFn.apply(x, z, weight, eps, activation == "silu")
 
 
 def _usable(x: torch.Tensor, weight: torch.Tensor) -> bool:
@@ -363,7 +417,8 @@ def _usable(x: torch.Tensor, weight: torch.Tensor) -> bool:
 def _norm_forward(self, x):
     if not _usable(x, self.weight):
         return type(self).forward(self, x)
-    return rms_norm(x, self.weight, self.eps, 1.0)
+    size = getattr(self, "group_size", None)
+    return rms_norm(x, self.weight, self.eps, 1.0, 1 if size is None else x.shape[-1] // size)
 
 
 def _plain_norm_forward(self, x):
@@ -375,22 +430,27 @@ def _plain_norm_forward(self, x):
 def _gated_forward(self, hidden_states, gate):
     if not (_usable(hidden_states, self.weight) and gate.shape == hidden_states.shape and gate.is_cuda):
         return type(self).forward(self, hidden_states, gate)
-    if getattr(self, "activation", "silu") != "silu":
+    activation = getattr(self, "activation", "silu")
+    if activation not in ("silu", "sigmoid"):
         return type(self).forward(self, hidden_states, gate)
-    return gated_rms_norm(hidden_states, gate, self.weight, self.variance_epsilon)
+    return gated_rms_norm(hidden_states, gate, self.weight, self.variance_epsilon, activation)
 
 
 #: class name -> fused forward. The zero-centred RMSNorm (``(1 + w)``, weight in fp32 before the
-#: cast) and the gated one of the Qwen3.5 / Qwen3-Next family; the plain one of Mistral 5.
+#: cast) and the gated one of the Qwen3.5 / Qwen3-Next and Qwen4 families; the plain one of Mistral 5.
 SUPPORTED = {
     "Qwen3_5RMSNorm": _norm_forward,
     "Qwen3_5TextRMSNorm": _norm_forward,
     "Qwen3_5MoeRMSNorm": _norm_forward,
     "Qwen3NextRMSNorm": _norm_forward,
+    "Qwen4MoeTextRMSNorm": _norm_forward,
+    "Qwen4ExpTextRMSNorm": _norm_forward,
     "MistralLarge5RMSNorm": _plain_norm_forward,
     "Qwen3_5RMSNormGated": _gated_forward,
     "Qwen3_5MoeRMSNormGated": _gated_forward,
     "Qwen3NextRMSNormGated": _gated_forward,
+    "Qwen4MoeTextRMSNormGated": _gated_forward,
+    "Qwen4ExpTextRMSNormGated": _gated_forward,
 }
 
 

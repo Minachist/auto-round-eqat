@@ -183,10 +183,14 @@ class BlockAPConfig(SignRoundConfig):
             Set it to what fits: the longest row or more. ``None``: off.
         tuned_blocks: Directory with the shards of an interrupted run of the same settings. A block whose tensors are
             all there takes its quantized weights and trained fp parameters from them and is not trained again.
-        fused_norm: Run the block's RMSNorms (the Qwen3.5 family's zero-centred and gated ones) with
+        fused_norm: Run the block's RMSNorms (the Qwen3.5 and Qwen4 families' zero-centred and gated ones,
+            Mistral 5's) and the mixtures of Qwen4's hyper connections with
             fused Triton kernels in the reference collection, the tuning and the output collection
             alike (CUDA only; about 1 in 10^5 outputs differs from eager by one bf16 ulp, from the
             summation order of the mean). The trained norm weights get their gradient from the fused backward.
+        skip_padding: Leave the tokens after a row's last one in the loss (right padding) out of the matrix products of
+            the MLP and of the quantized linears (``token_pack.py``). A causal decoder's other tokens do not see them,
+            so the loss and the gradients stay the same. ``False`` for a block whose tokens can see later ones.
         **kwargs: Forwarded to :class:`SignRoundConfig` (``nblocks``,
             ``enable_quanted_input``, ``nsamples``, ...). ``iters`` is derived from
             ``epochs`` and only used for logging and scheduling heuristics.
@@ -220,6 +224,7 @@ class BlockAPConfig(SignRoundConfig):
         loss_weights: str | None = None,
         fused_qdq: bool = True,
         fused_norm: bool = True,
+        skip_padding: bool = True,
         expert_parallel: str = "auto",
         train_router: bool = False,
         adam_state_dtype: str = "fp32",
@@ -305,6 +310,7 @@ class BlockAPConfig(SignRoundConfig):
         self.loss_weights = loss_weights
         self.fused_qdq = bool(fused_qdq)
         self.fused_norm = bool(fused_norm)
+        self.skip_padding = bool(skip_padding)
         self.expert_parallel = expert_parallel
         self.train_router = bool(train_router)
         self.adam_state_dtype = adam_state_dtype
@@ -467,6 +473,13 @@ class BlockAPConfig(SignRoundConfig):
             default=True,
             action="boolean_optional",
             help="Fused Triton RMSNorms (CUDA).",
+        )
+        add(
+            "--bap_skip_padding",
+            field="skip_padding",
+            default=True,
+            action="boolean_optional",
+            help="Leave right padding out of the matrix products of dense blocks (the results stay the same).",
         )
         add(
             "--bap_expert_parallel",
