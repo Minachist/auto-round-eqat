@@ -195,9 +195,8 @@ class BlockAPConfig(SignRoundConfig):
             so the loss and the gradients stay the same. ``False`` for a block whose tokens can see later ones.
         token_share: Share of the tokens in the loss that a training step uses, drawn anew every time and spread evenly
             along the rows (``token_pack.py``). The tokens of a row are alike, so 0.25 trains almost as well per step as
-            1.0, and the matrix products that only the other tokens need are left out: the MLP (the experts) and the
-            mixer's queries, gates and output projection run on the drawn tokens. ``loss_type="mse"``; blocks with
-            expert parallel need ``micro_tokens``.
+            1.0, and the matrix products that only the other tokens need are left out: the MLP and the mixer's queries,
+            gates and output projection run on the drawn tokens. ``loss_type="mse"``, dense blocks.
         sync_every: Under torchrun, a dense block's optimizer steps between two exchanges. 1: the ranks sum their gradients
             in every step. N > 1: every rank takes the steps on its own rows alone, and every N steps, and at the end, the
             ranks average the trained tensors. An AdamW step has about the size of the learning rate however noisy its
@@ -533,7 +532,7 @@ class BlockAPConfig(SignRoundConfig):
             default=1.0,
             type=float,
             help="Share of the tokens a training step computes the loss on, drawn anew every step; the products that only "
-            "the other tokens need are left out (e.g. 0.25). MoE blocks with expert parallel: with --bap_micro_tokens.",
+            "the other tokens need are left out (e.g. 0.25). Dense blocks.",
         )
         add(
             "--bap_sync_every",

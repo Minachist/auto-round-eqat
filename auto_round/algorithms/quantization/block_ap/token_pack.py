@@ -24,9 +24,8 @@ linears whose output at a token stays at that token (queries, gates, the output 
 linears that later tokens look back on (keys, values, the inputs of a linear attention's state) run on all real ones.
 :func:`context_linears` tells the two kinds apart by following the gradient of one token's output.
 
-A MoE block whose decoder layer takes several rows joined along the tokens (``supports_row_tokens``) gets the drawn
-tokens as :class:`RowTokens` and hands back their outputs alone: only the mixers run on whole rows, so the experts and
-the exchange between the ranks see the drawn tokens and nothing else.
+This is for dense blocks. An expert of a MoE sees few tokens as it is: on Qwen4-35B-A3B a quarter of the tokens raised the
+KL by 5% and saved 3% of the time.
 """
 
 from __future__ import annotations
@@ -70,39 +69,11 @@ def proportional(weight: torch.Tensor, share: float) -> torch.Tensor:
     return p.clamp_min(1e-4)
 
 
-class RowTokens:
-    """The drawn tokens of a forward on joined rows. ``positions``: where they are in the joined row, ascending."""
-
-    def __init__(self, positions: torch.Tensor, row_lengths: list, linears: list):
-        self.positions, self._linears = positions, linears
-        ends = list(itertools.accumulate(row_lengths))
-        cuts = [0, *torch.searchsorted(positions, torch.tensor(ends, device=positions.device)).tolist()]
-        self._rows = [
-            (positions[a:b] - (end - n), (1, n)) for a, b, end, n in zip(cuts, cuts[1:], ends, row_lengths)
-        ]
-
-    @contextmanager
-    def mixer(self, row: int):
-        """The mixer of row ``row`` runs inside this: its linears whose output stays at its token take the drawn ones."""
-        for w in self._linears:
-            w._tokens = self._rows[row]
-        try:
-            yield
-        finally:
-            for w in self._linears:
-                w._tokens = None
-
-    def take(self, *tensors) -> list:
-        """The drawn tokens of ``tensors`` [1, tokens, ...]."""
-        return [t.index_select(1, self.positions.to(t.device)) for t in tensors]
-
-
-def context_linears(block, wrappers: list, forward, units: list | None = None) -> set:
+def context_linears(block, wrappers: list, forward) -> set:
     """``id`` of the ``wrappers`` whose output at one token reaches the block's output at another one.
 
     ``forward()`` runs the block on one sample, ``[1, tokens, hidden]``. The gradient of one token's output is followed
-    back to every wrapper's output; it leaves zeros at the tokens that do not matter to it. ``units``: everything that
-    collects a weight gradient in the block, when that is more than the wrappers."""
+    back to every wrapper's output; it leaves zeros at the tokens that do not matter to it."""
     seen, hooks = {}, []
 
     def keep(module, _args, out):
@@ -119,7 +90,7 @@ def context_linears(block, wrappers: list, forward, units: list | None = None) -
     finally:
         for hook in hooks:
             hook.remove()
-        for w in wrappers if units is None else units:
+        for w in wrappers:
             w.begin_step()  # the weight gradients of this pass are not the training's
         for param in block.parameters():
             param.grad = None
@@ -229,16 +200,6 @@ class TokenPack:
         self.drawn = valid[taken]
         weight = 1 / probability[taken] if counts is None else counts[taken] / probability[taken]
         return torch.zeros(mask.shape, device=device).index_copy_(0, self.drawn, weight)
-
-    def row_means(self, samples, device) -> torch.Tensor:
-        """For the tokens of ``samples`` joined along them: 1 / the number of tokens in the loss of the token's row."""
-        each = torch.tensor([1 / max(1, self.counted[i]) for i in samples])
-        return each.repeat_interleave(torch.tensor([self.length[i] for i in samples])).to(device, non_blocking=True)
-
-    def take_rows(self, row_lengths) -> RowTokens:
-        """The tokens drawn for a forward on joined rows of ``row_lengths``."""
-        drawn, self.drawn = self.drawn, None
-        return RowTokens(drawn, list(row_lengths), self.local)
 
     @contextmanager
     def forward(self, samples, hidden_states):

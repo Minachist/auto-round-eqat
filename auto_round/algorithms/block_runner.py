@@ -665,9 +665,6 @@ class BlockForwardRunner:
         others = {**rows[0], "row_lengths": list(row_lengths)}
         if getattr(block, "needs_row_kwargs", False):
             others["row_kwargs"] = rows
-        pack = self.__dict__.get("token_pack")
-        if pack is not None and pack.drawn is not None:  # Block-AP: the output is wanted at these tokens only
-            others["row_tokens"] = pack.take_rows(row_lengths)
         return others
 
     # ── Input selection ──────────────────────────────────────────────────────

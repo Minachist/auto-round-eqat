@@ -183,8 +183,8 @@ block little.
   spread evenly along the rows. Only the linears that later tokens look back on (query, key and value of a linear
   attention, key and value of an attention) still run on all tokens. The MLP, the gates and the output projections run
   on the drawn ones, forward and backward. Which linears are which is found out per block, by following the gradient of
-  one token's output. In MoE blocks with expert parallelism the experts and the exchange between the ranks see only
-  the drawn tokens; this needs `--bap_micro_tokens`.
+  one token's output. Dense blocks only: an expert of a MoE sees few tokens as it is. On Qwen4-35B-A3B a quarter of the
+  tokens raised the KL by 5% and saved 3% of the time.
 * `--bap_solve_writers S` ends a block's training with a solve. The output projection of the attention and the down
   projection of the MLP add to the residual stream, so the squared error of the block is a quadratic form of their
   weights. One forward pass over the training rows gives its coefficients, summed over a share `S` of the tokens, and
@@ -216,23 +216,25 @@ The options together, for a dense model on three GPUs (with the arguments of [St
     --bap_token_probes probes.npz --bap_sync_every 8
 ```
 
-Measured on Qwen3.5 in W3 symmetric with group size 128, after stage 1, one run each. The KL is the one of
-`auto_round eval` on 64 / 192 chats that are not in the calibration data. Both rows of a model use 3 passes,
-`--bap_scale_init search` and the same learning-rate constant (0.12 for 0.8B, 0.106 for 4B).
+Measured on Qwen3.5 with group size 128, after stage 1, one run each. The KL is the one of `auto_round eval` on 64 / 192
+chats that are not in the calibration data. The usual training takes 2048 rows. All runs use 3 passes,
+`--bap_scale_init search` and the same learning-rate constant for both columns of a line (0.12 for 0.8B, 0.106 for 4B).
 
-| Model | Stage 1 | Rows | Multiply-adds | KL | Time |
+| Model | Rows | Multiply-adds | KL, usual training | KL, these options | Time |
 | --- | --- | --- | --- | --- | --- |
-| 0.8B, one RTX 3090 | all tokens | 2048 | 1 | 0.0553 / 0.0568 | 910 s |
-| | the options, without `--bap_sync_every` | 1024 | 0.27 | 0.0538 / 0.0547 | 519 s |
-| 4B, three RTX 3090 | all tokens | 2048 | 1 | 0.0503 / 0.0462 | 1557 s |
-| | the options | 2048 | 0.50 | 0.0474 / 0.0443 | 1151 s |
-| | the options, without `--bap_token_probes` | 2048 | 0.50 | 0.0503 / 0.0468 | 1072 s |
+| 4B W3, three RTX 3090 | 2048 | 0.50 | 0.0503 / 0.0462 | 0.0474 / 0.0443 | 1557 s -> 1151 s |
+| 0.8B W3, one RTX 3090 | 1024 | 0.27 | 0.0553 / 0.0568 | 0.0538 / 0.0546 | 910 s -> 473 s |
+| 0.8B W4 | 1024 | 0.27 | 0.0158 / 0.0166 | 0.0151 / 0.0156 | |
+| 0.8B W2 asymmetric | 2048 | 0.53 | 0.2408 / 0.2435 | 0.2208 / 0.2226 | |
 
-* The probes are measured once per model, which is not counted above: 125 s for the 4B on one GPU.
+* The gain is smaller after stage 2: 0.0424 / 0.0393 against 0.0407 / 0.0384 for the 4B.
+* The token probes are measured once per model, which is not counted above: 125 s for the 4B on one GPU. Without them the
+  KL of the 4B is about that of the usual training (0.0503 / 0.0468).
+* Fewer rows are not always enough. On the 4B, 1024 rows with the same number of updates gave a 4 to 7% higher KL
+  (measured with the first 8 blocks quantized), and the 0.8B in W2 with 1024 rows did a little worse than the usual
+  training (0.2483 / 0.2472).
 * On the 0.8B a step takes almost as long with a quarter of the tokens as with all of them: with matrices that small, the
-  attention, the fake quantization and AdamW take most of it. The time is saved by the smaller number of rows, which
-  cost no quality there. On the 4B, 1024 rows with the same number of updates gave a 4 to 7% higher KL (measured with
-  the first 8 blocks quantized).
+  attention, the fake quantization and AdamW take most of it. The time is saved by the smaller number of rows.
 
 ## Speed of stage 2 on Qwen4-MoE and Mistral 5
 
