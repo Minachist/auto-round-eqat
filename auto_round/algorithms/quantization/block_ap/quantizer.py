@@ -1236,7 +1236,7 @@ class BlockAPQuantizer(SignRoundQuantizer):
         logger.info(
             "Block-AP %s: %d linears, %d steps (%d epochs x %d, micro batch %d x %d), %d held out, "
             "trainable %.1fM weights (+%d fp tensors) and %.2fM scale/zero [%s, %s, select=%s, ema=%g, trust=%g, "
-            "init=%s, fused=%s, fused norms=%d, ranks=%d]",
+            "init=%s, fused=%s, fused norms=%d, ranks=%s]",
             block_ctx.block_name,
             len(wrappers),
             total_steps,
@@ -1256,7 +1256,7 @@ class BlockAPQuantizer(SignRoundQuantizer):
             "rtn" if not cfg.init_from else cfg.init_from,
             cached,
             self._fused_norms,
-            world,
+            f"{world}, averaged every {cfg.sync_every} steps" if ddp and not ep_on and cfg.sync_every > 1 else world,
         )
 
         # ---- EMA, snapshots and evaluation ----
