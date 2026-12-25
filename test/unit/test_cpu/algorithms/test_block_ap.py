@@ -541,3 +541,24 @@ def test_searched_scale_rounds_better(device, bits, sym):
     # the factors tried do not hold 1.0 itself: a group may lose a little
     assert float((errors[1] / errors[0]).max()) < 1.05
     assert float(errors[1].sum() / errors[0].sum()) < {2: 0.75, 3: 0.9, 4: 0.97}[bits]
+
+
+@pytest.mark.parametrize(
+    "options, message",
+    [
+        ({"token_share": 0.0}, "token_share"),
+        ({"token_share": 1.5}, "token_share"),
+        ({"solve_writers": 2.0}, "share of the tokens"),
+        ({"solve_writers": 0.25, "select": "best"}, "last step"),
+        ({"solve_writers": 0.25, "select": "last", "ema_decay": 0.9}, "last step"),
+        ({"sync_every": 0}, "sync_every"),
+        ({"sync_every": 8, "select": "last", "ema_decay": 0.9}, "ema_decay"),
+        ({"token_probes": "probes.npz"}, "token_share"),
+        ({"token_share": 0.25, "loss_type": "token_rel"}, "mse"),
+    ],
+)
+def test_options_for_fewer_products_refuse_what_they_cannot_do(options, message):
+    from auto_round.algorithms.quantization.block_ap.config import BlockAPConfig
+
+    with pytest.raises(ValueError, match=message):
+        BlockAPConfig(**options)

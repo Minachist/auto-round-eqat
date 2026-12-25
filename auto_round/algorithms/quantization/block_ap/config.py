@@ -270,8 +270,10 @@ class BlockAPConfig(SignRoundConfig):
             raise ValueError("`token_probes` weighs the tokens that `token_share` < 1 draws")
         if loss_type != "mse" and (float(token_share) < 1.0 or solve_writers):
             raise ValueError("`token_share` and `solve_writers` need loss_type='mse'")
-        if select == "best" and solve_writers:
-            raise ValueError("`solve_writers` starts from the last step: it does not go with select='best'")
+        if solve_writers and (select == "best" or ema_decay):
+            raise ValueError("`solve_writers` starts from the last step: no select='best' and no `ema_decay` with it")
+        if int(sync_every) > 1 and ema_decay:
+            raise ValueError("`ema_decay` follows the steps that all ranks take together: it needs sync_every=1")
         if adam_state_dtype not in ("fp32", "bf16"):
             raise ValueError(f"`adam_state_dtype` must be 'fp32' or 'bf16', got {adam_state_dtype!r}")
         if expert_parallel not in ("auto", "off"):
