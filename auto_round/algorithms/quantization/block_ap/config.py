@@ -201,6 +201,9 @@ class BlockAPConfig(SignRoundConfig):
             (the attention's output projection, then the MLP's down projection) by coordinate descent on the
             calibration rows' squared error, which is a quadratic form of their weights (``writers.py``). Two forward
             passes on a quarter of the tokens; about as much as a several times longer training gains.
+        token_probes: File of ``sensitivity.py``, fitted on a few rows of the same BF16 model: what the error of a token
+            counts for the final KL, predicted from the reference output. The loss (and ``solve_writers``) weighs the
+            tokens by its square root and draws them in proportion. Needs ``token_share`` < 1.
         **kwargs: Forwarded to :class:`SignRoundConfig` (``nblocks``,
             ``enable_quanted_input``, ``nsamples``, ...). ``iters`` is derived from
             ``epochs`` and only used for logging and scheduling heuristics.
@@ -237,6 +240,7 @@ class BlockAPConfig(SignRoundConfig):
         skip_padding: bool = True,
         token_share: float = 1.0,
         solve_writers: bool = False,
+        token_probes: str | None = None,
         expert_parallel: str = "auto",
         train_router: bool = False,
         adam_state_dtype: str = "fp32",
@@ -248,6 +252,8 @@ class BlockAPConfig(SignRoundConfig):
             raise ValueError("`micro_tokens` must be >= 1")
         if not 0.0 < float(token_share) <= 1.0:
             raise ValueError("`token_share` must be in (0, 1]")
+        if token_probes and not float(token_share) < 1.0:
+            raise ValueError("`token_probes` weighs the tokens that `token_share` < 1 draws")
         if loss_type != "mse" and (float(token_share) < 1.0 or solve_writers):
             raise ValueError("`token_share` and `solve_writers` need loss_type='mse'")
         if select == "best" and solve_writers:
@@ -331,6 +337,7 @@ class BlockAPConfig(SignRoundConfig):
         self.skip_padding = bool(skip_padding)
         self.token_share = float(token_share)
         self.solve_writers = bool(solve_writers)
+        self.token_probes = token_probes
         self.expert_parallel = expert_parallel
         self.train_router = bool(train_router)
         self.adam_state_dtype = adam_state_dtype
@@ -518,6 +525,14 @@ class BlockAPConfig(SignRoundConfig):
             action="boolean_optional",
             help="After a block's training, solve the integers and scales of its attention output and down projections "
             "exactly on the calibration rows (coordinate descent).",
+        )
+        add(
+            "--bap_token_probes",
+            field="token_probes",
+            default=None,
+            type=str,
+            help="The .npz of `python -m auto_round.algorithms.quantization.block_ap.sensitivity`: the tokens weigh what "
+            "their error counts for the final KL (with --bap_token_share < 1).",
         )
         add(
             "--bap_expert_parallel",

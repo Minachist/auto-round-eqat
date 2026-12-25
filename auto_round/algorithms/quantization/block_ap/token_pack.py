@@ -55,6 +55,16 @@ def draw_evenly(probability: torch.Tensor, generator: torch.Generator | None = N
     return torch.diff(count, prepend=count.new_zeros(1)) >= 1
 
 
+def proportional(weight: torch.Tensor, share: float) -> torch.Tensor:
+    """Probabilities (<= 1) in proportion to ``weight`` whose sum is ``share`` x the number of entries."""
+    p = (weight * (share / weight.mean())).clamp(max=1.0)
+    for _ in range(3):  # what the capped entries cannot take goes to the others
+        free = p < 1
+        rest = share * p.numel() - (~free).sum()
+        p = torch.where(free, p * (rest / (p * free).sum().clamp_min(1e-9)), p).clamp(max=1.0)
+    return p.clamp_min(1e-4)
+
+
 def context_linears(block, wrappers: list, forward) -> set:
     """``id`` of the ``wrappers`` whose output at one token reaches the block's output at another one.
 
@@ -102,6 +112,8 @@ class TokenPack:
         self.linears = []  # the quantized linears outside the MLP that need every real token
         self.local = []  # and those that run on the loss tokens alone
         self.drawn = None  # the loss tokens of the next forward
+        self.level = None  # the mean importance of the tokens of the first draw
+        self.over_ranks = None  # torchrun: sums a tensor over the ranks in place (each draws for itself)
         self._generator = None
         self.mlps = [
             m for m in block.children() if type(m).__name__.endswith("MLP") and "forward" not in m.__dict__
@@ -126,7 +138,7 @@ class TokenPack:
 
     def start(self, seed: int) -> None:
         """The draws of a block's training start here."""
-        self.seed, self._generator = seed, None
+        self.seed, self._generator, self.level = seed, None, None
 
     def detach(self) -> None:
         self.linears, self.local, self.drawn = [], [], None
@@ -150,23 +162,41 @@ class TokenPack:
             tokens = tokens.pin_memory()
         return tokens.to(device, non_blocking=True)
 
-    def draw(self, samples, device, share: float | None = None) -> torch.Tensor:
+    def draw(self, samples, device, share: float | None = None, importance: torch.Tensor | None = None) -> torch.Tensor:
         """Draw the loss tokens of the next forward, a forward of ``samples``: a ``share`` of their tokens in the loss,
-        spread evenly along the rows. Returns the weight of every token of the batch, flattened: 0, or 1 / share, so
-        that the weighted sum of the errors estimates the sum over all tokens in the loss."""
+        spread evenly along the rows. Returns the weight of every token of the batch, flattened (0: not drawn), so that
+        the weighted sum of the errors estimates the sum over all tokens in the loss.
+
+        ``importance`` [tokens of the batch]: what a token's error counts, in any unit (the first draw sets it). The
+        tokens are then drawn in proportion to it; the ones that count the most are always taken."""
         share = self.loss_share if share is None else share
         if self._generator is None:
             self._generator = torch.Generator(device).manual_seed(self.seed)
         mask = torch.cat([self.masks[i].reshape(-1) for i in samples]).to(device, non_blocking=True) != 0
         valid = mask.nonzero().squeeze(1)
+        counts = None
+        if importance is not None:
+            counts = importance.to(device).index_select(0, valid)
+            if self.level is None:  # one constant for the block's whole training, the same on every rank
+                seen = torch.stack([counts.sum().double(), counts.new_tensor(float(counts.numel())).double()])
+                if self.over_ranks is not None:
+                    self.over_ranks(seen)
+                self.level = float(seen[0] / seen[1].clamp_min(1))
+            counts = counts / self.level
         if share >= 1:
             self.drawn = valid
-            return mask.float()
-        taken = draw_evenly(torch.full(valid.shape, share, device=device), self._generator)
+            weight = mask.float() if counts is None else torch.zeros(mask.shape, device=device).index_copy_(0, valid, counts)
+            return weight
+        if counts is None:
+            probability = torch.full(valid.shape, share, device=device)
+        else:
+            probability = proportional(counts, share)
+        taken = draw_evenly(probability, self._generator)
         if not bool(taken.any()):
             taken[:1] = True  # a batch of a few tokens
         self.drawn = valid[taken]
-        return torch.zeros(mask.shape, device=device).index_fill_(0, self.drawn, 1 / share)
+        weight = 1 / probability[taken] if counts is None else counts[taken] / probability[taken]
+        return torch.zeros(mask.shape, device=device).index_copy_(0, self.drawn, weight)
 
     @contextmanager
     def forward(self, samples, hidden_states):

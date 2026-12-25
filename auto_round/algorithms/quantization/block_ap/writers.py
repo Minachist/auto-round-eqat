@@ -61,7 +61,7 @@ class WriterForm:
         device = wrapper.device
         self.H = torch.zeros(wrapper.in_features, wrapper.in_features, device=device)
         self.C = torch.zeros(wrapper.out_features, wrapper.in_features, device=device)
-        self.totals = torch.zeros(2, dtype=torch.float64, device=device)  # tokens, squared error
+        self.totals = torch.zeros(2, dtype=torch.float64, device=device)  # tokens (their weight), squared error
         self._input = None
         self._hook = wrapper.register_forward_pre_hook(self._keep)
 
@@ -69,15 +69,20 @@ class WriterForm:
         self._input = args[0].detach()
 
     @torch.no_grad()
-    def add(self, pred: torch.Tensor, ref: torch.Tensor, tokens: torch.Tensor) -> None:
-        """The batch just run: its output, its reference and the positions, flattened, of the tokens to count."""
+    def add(self, pred: torch.Tensor, ref: torch.Tensor, tokens: torch.Tensor, weight: torch.Tensor | None = None) -> None:
+        """The batch just run: its output, its reference, the positions, flattened, of the tokens to count, and what
+        each of them counts (``None``: the same)."""
         m, self._input = self._input, None
         m = m.reshape(-1, m.shape[-1])
         if m.shape[0] != tokens.numel():  # else the forward itself ran on these tokens only
             m = m.index_select(0, tokens)
         error = ref.reshape(-1, ref.shape[-1]).index_select(0, tokens).float()
         error -= pred.detach().reshape(-1, pred.shape[-1]).index_select(0, tokens).float()
-        self.totals += torch.stack([error.new_tensor(float(tokens.numel())), error.square().sum()]).double()
+        if weight is not None:
+            root = weight.sqrt().unsqueeze(1)
+            m, error = m.float() * root, error * root
+        total = error.new_tensor(float(tokens.numel())) if weight is None else weight.sum()
+        self.totals += torch.stack([total, error.square().sum()]).double()
         m = m.to(torch.bfloat16)
         torch.addmm(self.H, m.t(), m, out_dtype=torch.float32, out=self.H)
         torch.addmm(self.C, error.to(torch.bfloat16).t(), m, out_dtype=torch.float32, out=self.C)

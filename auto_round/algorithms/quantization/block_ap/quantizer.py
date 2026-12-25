@@ -646,7 +646,9 @@ class BlockAPQuantizer(SignRoundQuantizer):
                 (max(computed) / mean) if mean else 0.0,
             )
 
-    def _solve_writers(self, block, wrappers, inputs, outputs, input_others, samples, pack, ddp, device, loss_device):
+    def _solve_writers(
+        self, block, wrappers, inputs, outputs, input_others, samples, pack, importance, ddp, device, loss_device
+    ):
         """Solve the linears that write to the block's output on this block's training samples (``writers.py``)."""
         from auto_round.algorithms.quantization.block_ap import writers
 
@@ -665,11 +667,13 @@ class BlockAPQuantizer(SignRoundQuantizer):
                         x, ref = prefetcher.get(k)
                     else:
                         x, ref = _gather_pair(inputs, outputs, indices, device, loss_device)
-                    pack.draw(indices, device, writers.TOKEN_SHARE)
+                    counts = None if importance is None else importance(ref)
+                    weight = pack.draw(indices, device, writers.TOKEN_SHARE, counts)
                     tokens = pack.drawn
+                    weight = None if counts is None else weight.index_select(0, tokens)
                     with torch.no_grad():
                         pred = self.block_forward.forward_batch(block, x, inputs, input_others, indices, device)
-                    form.add(pred, ref.to(pred.device), tokens)
+                    form.add(pred, ref.to(pred.device), tokens, weight)
             finally:
                 form.close()
                 if prefetcher is not None:
@@ -678,11 +682,16 @@ class BlockAPQuantizer(SignRoundQuantizer):
                 form.reduce()
             done = form.solve()
             wrapper.refresh()
-            notes.append(
-                f"{name.rpartition('.')[2]} {done['before']:.3e} -> {done['after']:.3e} "
-                f"({done['changed']:.1%} of the integers, {time.time() - start:.1f} s)"
-            )
-        return ", solved " + ", ".join(notes) if notes else ""
+            notes.append((name.rpartition(".")[2], done, time.time() - start))
+        if not notes:
+            return ""
+        # the loss before each solve, measured on the way, and after the last one
+        losses = [done["before"] for _, done, _ in notes] + [notes[-1][1]["after"]]
+        return (
+            f", solved {' and '.join(name for name, _, _ in notes)}: loss {' -> '.join(f'{v:.3e}' for v in losses)}, "
+            f"{' / '.join(format(done['changed'], '.1%') for _, done, _ in notes)} of the integers changed "
+            f"({sum(took for _, _, took in notes):.1f} s)"
+        )
 
     def _init_source(self):
         """The checkpoint Block-AP starts from (``init_from``), opened once."""
@@ -1080,6 +1089,8 @@ class BlockAPQuantizer(SignRoundQuantizer):
             context = None
             if cfg.token_share < 1 or cfg.solve_writers:
                 pack.start(zlib.crc32(block_ctx.block_name.encode()) ^ (rank << 16))
+                if ddp:
+                    pack.over_ranks = torch.distributed.all_reduce
                 if not cfg.skip_padding:
                     pack.keep = list(pack.length)
 
@@ -1106,6 +1117,17 @@ class BlockAPQuantizer(SignRoundQuantizer):
                         len(pack.linears),
                         len(wrappers),
                     )
+
+        importance = None  # what a token's error counts, from the reference outputs
+        if cfg.token_probes:
+            from auto_round.algorithms.quantization.block_ap.sensitivity import TokenProbes
+
+            if getattr(self, "_token_probes", None) is None:
+                self._token_probes = TokenProbes(cfg.token_probes)
+            probed = self._token_probes.layer(block_ctx.block_name)
+
+            def importance(ref):
+                return self._token_probes.importance(probed, ref)
 
         # for the end-of-block report: where the grid started
         init_zero = [w.zero_point.detach().round().clone() if w.zero_point is not None else None for w in wrappers]
@@ -1332,7 +1354,9 @@ class BlockAPQuantizer(SignRoundQuantizer):
                     # one forward for the whole micro batch (the runner would split it into batch_size
                     # pieces, and each piece would accumulate into the weight-gradient buffers again)
                     lengths = [int(active_inputs[i].shape[1]) for i in indices] if joined else None
-                    drawn = pack.draw(indices, device) if cfg.token_share < 1 else None
+                    drawn = None
+                    if cfg.token_share < 1:
+                        drawn = pack.draw(indices, device, importance=None if importance is None else importance(ref))
                     pred = self.block_forward.forward_batch(
                         block, x, active_inputs, input_others, indices, tuning.forward_device, row_lengths=lengths
                     )
@@ -1466,7 +1490,17 @@ class BlockAPQuantizer(SignRoundQuantizer):
         solved = ""
         if cfg.solve_writers:
             solved = self._solve_writers(
-                block, wrappers, active_inputs, fp_outputs, input_others, train_idx, pack, ddp, device, loss_device
+                block,
+                wrappers,
+                active_inputs,
+                fp_outputs,
+                input_others,
+                train_idx,
+                pack,
+                importance,
+                ddp,
+                device,
+                loss_device,
             )
         if os.environ.get("AR_BAP_MEMLOG"):
             f32 = [
