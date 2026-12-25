@@ -112,8 +112,8 @@ class NGramLookup(nn.Module):
     """Drop-in for the PLE's ``ngram_embedding`` (an ``nn.Embedding`` over the concatenated shards).
 
     The lookup runs on the host: ``weight`` is a 1-row CPU placeholder (the model reads its device), the rows come back
-    as a CPU bf16 tensor. ``sink`` (a [T, ...] tensor) receives a copy of the next result, ``override`` replaces the
-    next results without reading anything (rows kept by a cache); ``cache_bytes`` > 0 remembers whole lookups by their
+    as a CPU bf16 tensor. ``sinks`` ([T, ...] tensors or None) receive copies of the next results, one each, and
+    :meth:`feed` replaces the next results by rows a cache keeps; ``cache_bytes`` > 0 remembers whole lookups by their
     indices (the calibration rows are looked up again and again in stage 1).
     """
 
@@ -130,8 +130,8 @@ class NGramLookup(nn.Module):
         self._bounds = np.concatenate([[0], np.cumsum([s[0] for s in shapes])]).astype(np.int64)
         self.threads = int(threads or os.environ.get("AR_QWEN4_NGRAM_THREADS", "32"))
         self.register_buffer("weight", torch.zeros(1, self.dim, dtype=torch.bfloat16), persistent=False)
-        self.sink = None
-        self.override = None
+        self.sinks = []
+        self._feed, self._fed = None, 0
         self._segments = None
         self._pool = None
         self._cache = collections.OrderedDict()
@@ -155,11 +155,24 @@ class NGramLookup(nn.Module):
             self._pool = concurrent.futures.ThreadPoolExecutor(self.threads)
         return self._segments
 
+    def feed(self, rows: list | None) -> None:
+        """The next lookups are those of ``rows``, in this order, over and over (a backward recomputes them): each entry
+        holds a row's result, or None to look it up the first time and keep it. ``None`` ends it."""
+        self._feed, self._fed = None if rows is None else list(rows), 0
+
     @torch.no_grad()
     def forward(self, ngram_ids: torch.Tensor) -> torch.Tensor:
         shape = tuple(ngram_ids.shape)
-        if self.override is not None:
-            return self.override.reshape(*shape, self.dim)
+        if self._feed is not None:
+            k = self._fed % len(self._feed)
+            self._fed += 1
+            if self._feed[k] is None:
+                feed, self._feed = self._feed, None
+                try:
+                    feed[k] = self.forward(ngram_ids)
+                finally:
+                    self._feed = feed
+            return self._feed[k].reshape(*shape, self.dim)
         idx = ngram_ids.reshape(-1).to("cpu", torch.int64).numpy()
         key = None
         if self._cache_cap:
@@ -187,8 +200,9 @@ class NGramLookup(nn.Module):
 
         list(self._pool.map(gather, np.array_split(order, self.threads)))
         t = torch.from_numpy(out).view(torch.bfloat16)
-        if self.sink is not None:
-            self.sink.copy_(t.view(self.sink.shape))
+        sink = self.sinks.pop(0) if self.sinks else None
+        if sink is not None:
+            sink.copy_(t.view(sink.shape))
         if key is not None and t.numel() * 2 <= self._cache_cap:
             self._cache[key] = t
             self._cache_bytes += t.numel() * 2

@@ -253,7 +253,8 @@ class EvalArgumentParser(argparse.ArgumentParser):
             default=0,
             type=int,
             metavar="N",
-            help="Mistral 5: join the rows into forwards of up to N tokens per GPU (0: one row per forward).",
+            help="Qwen4-MoE and Mistral 5: join the rows into forwards of up to N tokens per GPU "
+            "(0: one row per forward).",
         )
         kld_args.add_argument("--kld_output", default=None, type=str, help="Write the KL results as JSON here.")
 

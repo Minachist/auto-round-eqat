@@ -102,6 +102,7 @@ The Block-AP options:
 | `--bap_ema`, `--bap_trust` | 0 | EMA decay of the trained parameters; keep each weight within this many grid steps of its start. |
 | `--bap_init_from` | | Start from another pack-quantized compressed-tensors checkpoint of the same model. |
 | `--bap_fused_qdq`, `--bap_fused_norm` | on | The fused Triton kernels. |
+| `--bap_skip_padding` | on | Leave the padding after the end of a row out of the matrix products of dense blocks. The loss and the gradients stay the same. Needs the row lengths (`<rows>_len.npy`), and a model whose tokens do not see later ones. |
 | `--bap_expert_parallel` | `auto` | MoE experts under `torchrun`: each rank trains a share of the experts (`auto`), or every rank trains all of them (`off`). |
 | `--bap_train_router` | off | Train the MoE router weights. |
 | `--bap_adam_state_dtype` | `fp32` | `bf16` keeps the AdamW moments of the quantized weights in bf16 (stochastic rounding). |
@@ -151,8 +152,8 @@ The reference model runs first and keeps the hidden states that its head reads. 
 replaces it, so the two models are never in memory together. `--kld_cache DIR` keeps the reference states for
 later runs. For each dataset the report gives the mean KL per token and per row, quantiles, top-1 agreement and
 the NLL of both models. Use `--device_map` to put a large dense model on several GPUs. Qwen4-MoE and Mistral 5
-run under `torchrun` and need `--kld_cache`. For Mistral 5, `--kld_micro_tokens N` joins rows into forwards of up
-to N tokens per GPU, which is faster on short rows.
+run under `torchrun` and need `--kld_cache`. There, `--kld_micro_tokens N` joins rows into forwards of up to N tokens
+per GPU, which is faster on short rows.
 
 ## Speed and interrupted runs of stage 1
 
@@ -163,10 +164,11 @@ to N tokens per GPU, which is faster on short rows.
   the shards that run wrote. A block with all its tensors there is read back and not trained. Symmetric
   quantization only.
 
-## Speed of stage 2 on Mistral 5
+## Speed of stage 2 on Qwen4-MoE and Mistral 5
 
 * `refine --micro_tokens N` joins the rows of an update into forward passes of up to N tokens per rank, and gives
   the ranks about the same number of tokens. The loss is still the mean over the rows. A longer row runs alone.
+  With `--teacher_cache`, the same option joins the rows of the reference model while the cache is filled.
 
 ## Memory
 
@@ -180,8 +182,8 @@ with an out-of-memory error.
   N GiB of the pools of each process in host memory and the rest in the files. `AR_DISK_STREAM_MODEL=1` reads
   the blocks from the checkpoint one at a time.
 * Stage 2: `--teacher`, `--teacher_cache`, `--student_from_ct`, `--embed_on_host` and `--ckpt_layers`.
-  For Mistral 5, `--stash_on_host` keeps the inputs of the layers, which the backward recomputes from, in
-  page-locked host memory (5.6 GiB per rank for 40 layers, 8192 tokens and a width of 9216).
+  For Qwen4-MoE and Mistral 5, `--stash_on_host` keeps the inputs of the layers, which the backward recomputes from,
+  in page-locked host memory (5.6 GiB per rank for 40 layers, 8192 tokens and a width of 9216).
 
 ## Environment variables
 

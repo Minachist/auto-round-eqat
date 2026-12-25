@@ -80,15 +80,18 @@ def test_ngram_lookup_from_shards_and_flat_table(tmp_path):
     idx = torch.tensor([[14, 0, 7], [5, 5, 4]])
     assert torch.equal(look(idx), full[idx])
     sink = torch.empty(6, 4, dtype=torch.bfloat16)
-    look.sink = sink
+    look.sinks = [None, sink]
+    look(idx.flip(0))
     look(idx)
-    assert torch.equal(sink, full[idx].view(6, 4))
-    look.sink, look.override = None, torch.zeros(6, 4, dtype=torch.bfloat16)
-    assert look(idx).abs().sum() == 0
+    assert torch.equal(sink, full[idx].view(6, 4)) and not look.sinks
+    look.feed([torch.zeros(6, 4, dtype=torch.bfloat16), None])
+    for _ in range(2):  # a forward and the backward that recomputes it: the kept row, then the one looked up
+        assert look(idx).abs().sum() == 0
+        assert torch.equal(look(idx.flip(0)), full[idx.flip(0)])
     build(model, str(tmp_path / "table"))
     flat = NGramLookup(model, str(tmp_path / "table"), threads=3, cache_bytes=1 << 20)
     assert torch.equal(flat(idx), full[idx]) and torch.equal(flat(idx), full[idx])  # the second from its cache
-    look.override = None
+    look.feed(None)
     with pytest.raises(IndexError):
         look(torch.tensor([15]))
 

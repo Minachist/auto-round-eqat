@@ -49,10 +49,11 @@ class E2EQPConfig:
         adam_eps: AdamW eps (None: 1e-8).
         select: The kept scales: "last" (None: the default) or "best" (lowest held-out KL, step 0 included).
         val_every: Also measure the held-out KL every this many steps (0: per epoch only; None: dense 0, Qwen4-MoE 24).
-        micro_tokens: Mistral 5: join the rows of an update end to end into forwards of up to this many tokens per rank
-            (0: one row per forward). The loss stays the mean over the rows; a longer row runs alone.
-        stash_on_host: Mistral 5: keep the inputs of the layers, which the backward recomputes from, in page-locked host
-            memory instead of on the GPU (layers x tokens x 2 bytes x the residual streams' width per rank).
+        micro_tokens: Qwen4-MoE and Mistral 5: join the rows of an update end to end into forwards of up to this many
+            tokens per rank (0: one row per forward). The loss stays the mean over the rows; a longer row runs alone.
+        stash_on_host: Qwen4-MoE and Mistral 5: keep the inputs of the layers, which the backward recomputes from, in
+            page-locked host memory instead of on the GPU (layers x tokens x 2 bytes x the residual streams' width per
+            rank).
         kl_chunk: Positions per chunk of the full-vocabulary KL.
         teacher: Where the teacher's last hidden states come from: "ram" (computed once, kept on the host; one GPU),
             "online" (the BF16 model on each GPU), "stream" (its layers streamed from page-locked host memory).

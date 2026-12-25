@@ -157,12 +157,13 @@ def build_refine_parser(*, prog: str = "auto_round refine") -> argparse.Argument
         "--micro_tokens",
         type=int,
         default=d.micro_tokens,
-        help="Mistral 5: join the rows of an update into forwards of up to this many tokens (0: one row each).",
+        help="Qwen4-MoE and Mistral 5: join the rows of an update into forwards of up to this many tokens "
+        "(0: one row each).",
     )
     m.add_argument(
         "--stash_on_host",
         action="store_true",
-        help="Mistral 5: keep the layers' inputs for the backward in host memory instead of on the GPU.",
+        help="Qwen4-MoE and Mistral 5: keep the layers' inputs for the backward in host memory instead of on the GPU.",
     )
     m.add_argument("--kl_chunk", type=int, default=d.kl_chunk, help="Positions per chunk of the KL.")
     m.add_argument(

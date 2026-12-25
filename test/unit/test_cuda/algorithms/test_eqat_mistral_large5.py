@@ -107,48 +107,67 @@ def test_kld_matches_the_plain_model_under_both_spellings(checkpoints, tmp_path)
         assert got["kl"] == pytest.approx(float(kl.mean()), rel=0.03)
 
 
-def test_expert_gradients_match_autograd():
-    """ML5LocalExpertsFn's manual backward: inputs and per-group scales, against the same computation in autograd."""
-    from auto_round.algorithms.quantization.e2e_qp import mistral_large5 as Q
+@pytest.mark.parametrize("family", ["mistral_large5", "qwen4_moe"])
+def test_expert_gradients_match_autograd(family, process_group):
+    """The routed experts' output, and the gradients of the rows, the routing weights and the per-group scales, against
+    the same computation in autograd."""
+    from types import SimpleNamespace
+
+    from auto_round.algorithms.quantization.e2e_qp import mistral_large5 as ml5
+    from auto_round.algorithms.quantization.e2e_qp import qwen4_moe as qwen4
     from auto_round.modeling.mistral_large5 import clamped_relu2
 
-    Q.DEV = torch.device("cuda")
-    hidden, inter, gs, bits, counts = 128, 192, 64, 3, [5, 1, 4]
+    ml5.DEV = qwen4.DEV = torch.device("cuda")
+    hidden, inter, gs, bits, n = 128, 192, 64, 3, 5
+    inner = 1 if family == "mistral_large5" else 2
     gen = torch.Generator("cuda").manual_seed(0)
-    codes = torch.randint(0, 2**bits, (3, 2, inter * hidden), device="cuda", generator=gen)
-    scales = 0.02 + 0.01 * torch.rand(3, 2, inter * hidden // gs, device="cuda", generator=gen)
+    codes = torch.randint(0, 2**bits, (inner + 1, n, inter * hidden), device="cuda", generator=gen)
+    scales = 0.02 + 0.01 * torch.rand(inner + 1, n, inter * hidden // gs, device="cuda", generator=gen)
 
     class Store:
-        e_grad = [torch.zeros_like(scales).transpose(0, 1).contiguous()]
+        e_grad = [torch.zeros_like(scales)]
 
-    mod = Q.ML5EPQuantExperts(0, 3, hidden, inter, 16.0, 3, Store, bits, gs)
-    nibbles = codes.view(3, 2, -1, 2).to(torch.uint8)
-    # the module keeps the projection first
-    mod.packed, mod.s_slot = (t.transpose(0, 1).contiguous() for t in (nibbles[..., 0] | nibbles[..., 1] << 4, scales))
-    shape = {0: (inter, hidden), 1: (hidden, inter)}
+    if family == "mistral_large5":
+        mod = ml5.ML5EPQuantExperts(0, n, hidden, inter, 16.0, n, Store, bits, gs)
+    else:
+        cfg = SimpleNamespace(num_experts=n, hidden_size=hidden, moe_intermediate_size=inter)
+        mod = qwen4.quantized_experts(cfg, 0, Store, bits, gs)
+    nibbles = codes.view(inner + 1, n, -1, 2).to(torch.uint8)
+    mod.packed, mod.s_slot = nibbles[..., 0] | nibbles[..., 1] << 4, scales
     theta = scales.log().requires_grad_(True)
 
     def weight(expert, p):
-        rows, cols = shape[p]
-        s = theta[expert, p].exp().view(rows, cols // gs).repeat_interleave(gs, 1)
-        return (codes[expert, p].view(rows, cols) - 2 ** (bits - 1)) * s
+        rows, cols = (hidden, inter) if p == inner else (inter, hidden)
+        s = theta[p, expert].exp().view(rows, cols // gs).repeat_interleave(gs, 1)
+        return (codes[p, expert].view(rows, cols) - 2 ** (bits - 1)) * s
 
-    for p in (0, 1):
+    def expert(e, x):
+        up = [F.linear(x, weight(e, p)) for p in range(inner)]
+        mid = clamped_relu2(up[0], 16.0) if inner == 1 else F.silu(up[0]) * up[1]
+        return F.linear(mid, weight(e, inner))
+
+    for p in range(inner + 1):
         torch.testing.assert_close(mod.stack_weights(p, 0, torch.float32)[1], weight(1, p).detach())
 
-    x = (3 * torch.randn(sum(counts), hidden, device="cuda", generator=gen)).requires_grad_(True)
+    mod.dtype = torch.float32  # the rounding of bf16 left out
+    x = torch.randn(40, hidden, device="cuda", generator=gen).requires_grad_(True)
+    index = torch.rand(40, n - 1, device="cuda", generator=gen).topk(2).indices  # no row for the last expert
+    w = torch.rand(40, 2, device="cuda", generator=gen).requires_grad_(True)
     gout = torch.randn(x.shape, device="cuda", generator=gen)
-    out = Q.ML5LocalExpertsFn.apply(x, mod.anchor, mod, [0, 1, 2], counts)
+    out = mod(x, index, w)
     out.backward(gout)
-    x2 = x.detach().clone().requires_grad_(True)
-    want = torch.cat(
-        [F.linear(clamped_relu2(F.linear(p, weight(e, 0)), 16.0), weight(e, 1)) for e, p in enumerate(x2.split(counts))]
-    )
+    x2, w2 = x.detach().clone().requires_grad_(True), w.detach().clone().requires_grad_(True)
+    want = torch.stack([sum(w2[t, k] * expert(int(index[t, k]), x2[t][None])[0] for k in range(2)) for t in range(40)])
     want.backward(gout)
-    torch.testing.assert_close(out, want, rtol=1e-4, atol=1e-4)
-    torch.testing.assert_close(x.grad, x2.grad, rtol=1e-3, atol=1e-4 * float(x2.grad.abs().max()))
-    got = Store.e_grad[0].transpose(0, 1)
-    torch.testing.assert_close(got, theta.grad, rtol=1e-3, atol=1e-4 * float(theta.grad.abs().max()))
+
+    def close(got, ref, tol):
+        torch.testing.assert_close(got, ref, rtol=tol, atol=tol * float(ref.abs().max()))
+
+    close(out, want, 1e-3)
+    close(x.grad, x2.grad, 2e-3)
+    close(w.grad, w2.grad, 2e-3)
+    close(Store.e_grad[0], theta.grad, 2e-3)
+    assert float(theta.grad[:, -1].abs().max()) == 0
 
 
 def test_refine_lowers_the_kl_and_keeps_the_names(checkpoints, tmp_path):

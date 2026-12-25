@@ -55,6 +55,11 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 
+from auto_round.algorithms.quantization.block_ap.kl_kernels import kl_terms
+from auto_round.algorithms.quantization.block_ap.norm_kernels import fuse_rmsnorms
+from auto_round.algorithms.quantization.block_ap.stream_kernels import fuse_streams
+from auto_round.modeling.qwen4_moe_rows import enable_row_lengths
+
 PFX = "model.language_model."
 BF16 = torch.bfloat16
 STE_DTYPE = torch.float16  # the forward uses the scale rounded to the checkpoint's dtype (straight-through gradient)
@@ -296,8 +301,8 @@ def load_fp(module: nn.Module, prefix: str, W: Weights, skip=(), fallback: Weigh
 
 
 class IndexerReplay:
-    """The QSA indexer's selection (top-k positions) recorded in the forward and replayed when the backward recomputes
-    the layer (the selection has no gradient)."""
+    """The QSA indexer's selections (top-k positions) recorded in the forward and replayed when the backward recomputes
+    the layer (the selection has no gradient). A layer selects once per row, so each layer's are kept in order."""
 
     mode = None
     cache: dict = {}
@@ -311,11 +316,11 @@ class IndexerReplay:
 
         def forward(self, hidden_states, position_embeddings, attention_mask, cache=None, **kwargs):
             key = getattr(self, "_e2e_key", None)
-            if cls.mode == "replay" and key in cls.cache:
-                return cls.cache[key]
+            if cls.mode == "replay" and attention_mask is not None and cls.cache.get(key):
+                return cls.cache[key].pop(0)
             out = orig(self, hidden_states, position_embeddings, attention_mask, cache=cache, **kwargs)
-            if cls.mode == "record" and key is not None:
-                cls.cache[key] = out.detach()
+            if cls.mode == "record" and key is not None and out is not None:  # None: no choice to make
+                cls.cache.setdefault(key, []).append(out.detach())
             return out
 
         forward._e2e_replay = True
@@ -334,13 +339,22 @@ def require_batched_qsa(M):
         )
 
 
-def skeleton(M, tcfg, i: int) -> nn.Module:
+def skeleton(M, tcfg, i: int, fused: bool = False) -> nn.Module:
+    """Decoder layer ``i`` without weights; ``fused``: its RMSNorms and hyper connections run Block-AP's kernels."""
     with torch.device("meta"):
         layer = M.Qwen4MoeTextDecoderLayer(tcfg, i)
     layer = layer.to(BF16)
     if layer.layer_type != "linear_attention":
         layer.self_attn.indexer._e2e_key = i
-    return layer
+    if not enable_row_lengths(layer):
+        raise RuntimeError(f"{type(layer).__name__} does not take joined rows")
+    return fuse(layer) if fused else layer
+
+
+def fuse(module: nn.Module) -> nn.Module:
+    fuse_rmsnorms(module)
+    fuse_streams(module)
+    return module
 
 
 def make_ctx(M, tcfg, rotary, ids: torch.Tensor) -> dict:
@@ -360,7 +374,7 @@ def make_ctx(M, tcfg, rotary, ids: torch.Tensor) -> dict:
         ple_ids = torch.where(conv.bool(), ids, eos)
     with torch.no_grad():
         pe = rotary(emb, pos3)
-    return dict(position_embeddings=pe, attention_mask=causal, conv_mask=conv, ple_input_ids=ple_ids)
+    return dict(position_embeddings=pe, attention_mask=causal, conv_mask=conv, ple_input_ids=ple_ids, unpadded=True)
 
 
 def dense_experts_forward(self, hidden_states, top_k_index, top_k_weights):
@@ -392,8 +406,18 @@ def ngram_lookup(model_dir: str):
 
 
 # ------------------------------------------------------------------ reference
-def fill_reference_cache(model: str, rows: Rows, directory: str, chunk_gib: float = 0.0, ngram: bool = True) -> None:
-    """Fill (or finish) the reference cache of rows in directory from the BF16 model (all ranks take part)."""
+def fill_reference_cache(
+    model: str,
+    rows: Rows,
+    directory: str,
+    chunk_gib: float = 0.0,
+    ngram: bool = True,
+    micro_tokens: int = 0,
+    fused: bool = False,
+) -> None:
+    """Fill (or finish) the reference cache of rows in directory from the BF16 model (all ranks take part).
+    ``micro_tokens``: the rows go through a layer joined up to this many tokens (0: one by one)."""
+    from auto_round.algorithms.quantization.block_ap.expert_parallel import pack_rows
     M = modeling()
     tcfg = text_config(model)
     cache = TeacherCache(directory, rows, tcfg.hidden_size, model, create=True, ngram=ngram)
@@ -407,6 +431,8 @@ def fill_reference_cache(model: str, rows: Rows, directory: str, chunk_gib: floa
         mixer = M.Qwen4MoeTextGatedResidual(tcfg, use_combine=False)
     mixer = mixer.to(BF16).to_empty(device=DEV)
     load_fp(mixer, PFX + "hyper_connection_mixer.", W)
+    if fused:
+        fuse(mixer)
     # the rows go through the layers in chunks of consecutive rows whose positions fit chunk_gib of hidden states per
     # rank (0: all rows at once); each rank takes every world-th row of a chunk; a finished chunk is skipped
     if chunk_gib > 0:
@@ -430,6 +456,7 @@ def fill_reference_cache(model: str, rows: Rows, directory: str, chunk_gib: floa
         lens = rows.lengths[mine]
         offs = np.concatenate([[0], np.cumsum(lens)]).astype(np.int64)
         tokens = int(offs[-1])
+        packs = pack_rows([int(n) for n in lens], micro_tokens) if micro_tokens > 0 else [[j] for j in range(len(mine))]
         log(
             f"reference chunk {c + 1}/{len(chunks)}: rows {a}..{b - 1}, {int(rows.lengths[a:b].sum())} positions; "
             f"this rank holds {len(mine)} rows / {tokens} positions = {tokens * H * 2 / 2**30:.1f} GiB of hidden states"
@@ -455,7 +482,7 @@ def fill_reference_cache(model: str, rows: Rows, directory: str, chunk_gib: floa
             sd = nxt.result()
             if i + 1 < tcfg.num_hidden_layers:
                 nxt = pool.submit(read_layer, i + 1)
-            layer = skeleton(M, tcfg, i)
+            layer = skeleton(M, tcfg, i, fused)
             if layer.ple is not None:
                 layer.ple.ple_embedding.ngram_embedding = nn.Identity()
             layer.to_empty(device=DEV)
@@ -474,13 +501,15 @@ def fill_reference_cache(model: str, rows: Rows, directory: str, chunk_gib: floa
             layer.eval()
             tload = time.time() - tl0
             with torch.no_grad():
-                for j, r in enumerate(mine):
-                    ids = rows.row(r).to(DEV)
-                    h = stash[offs[j] : offs[j + 1]].to(DEV, non_blocking=True).unsqueeze(0)
+                for pack in packs:
+                    n = [int(lens[j]) for j in pack]
+                    h = torch.cat([stash[offs[j] : offs[j + 1]].to(DEV, non_blocking=True) for j in pack]).unsqueeze(0)
                     if ng is not None:
-                        ng.sink = cache.ngram_view(r)  # None when the cache keeps no n-gram rows
-                    out = layer(h, **make_ctx(M, tcfg, rotary, ids))
-                    stash[offs[j] : offs[j + 1]].copy_(out[0], non_blocking=True)
+                        ng.sinks = [cache.ngram_view(mine[j]) for j in pack]  # None when the cache keeps no n-gram rows
+                    ctx = [make_ctx(M, tcfg, rotary, rows.row(mine[j]).to(DEV)) for j in pack]
+                    out = layer(h, row_lengths=n, row_kwargs=ctx)
+                    for j, part in zip(pack, out[0].split(n)):
+                        stash[offs[j] : offs[j + 1]].copy_(part, non_blocking=True)
                 torch.cuda.synchronize()
             layer.mlp.experts.__dict__.pop("forward", None)  # break the bound method's cycle (else 5 GB stay)
             del layer, ng
@@ -514,12 +543,14 @@ def fill_reference_cache(model: str, rows: Rows, directory: str, chunk_gib: floa
     log(f"reference cache done: {directory} ({cache.meta['tokens']} positions, {(time.time() - t_all) / 60:.0f} min)")
 
 
-def open_reference_cache(model: str, rows: Rows, directory: str, chunk_gib: float = 0.0) -> TeacherCache:
+def open_reference_cache(
+    model: str, rows: Rows, directory: str, chunk_gib: float = 0.0, micro_tokens: int = 0, fused: bool = False
+) -> TeacherCache:
     """The reference cache of rows in directory: filled first when the directory does not exist or is unfinished."""
     tcfg = text_config(model)
     meta = os.path.join(directory, "meta.json")
     if not os.path.exists(meta) or not TeacherCache(directory, rows, tcfg.hidden_size, model, False, None).complete():
-        fill_reference_cache(model, rows, directory, chunk_gib)
+        fill_reference_cache(model, rows, directory, chunk_gib, True, micro_tokens, fused)
     cache = TeacherCache(directory, rows, tcfg.hidden_size, model, create=False, ngram=None)
     if not cache.complete():
         raise ValueError(f"reference cache {directory} is incomplete")
@@ -587,146 +618,13 @@ class QLin(nn.Module):
         return K.DequantLinear.apply(x, self.scale(), self)
 
 
-class LocalExpertsFn(torch.autograd.Function):
-    """On the owning rank: the received rows (sorted by expert) through its experts. The scales' gradient (with respect
-    to log|s|, fp32) is added to mod.grad[layer] directly, not returned to autograd. Weights are rebuilt each pass."""
+def quantized_experts(tcfg, layer_idx: int, store, bits: int, gs: int):
+    """One layer's routed experts of this rank (gate_proj, up_proj, down_proj)."""
+    from auto_round.algorithms.quantization.block_ap.kernels import joined_silu_glu
+    from auto_round.algorithms.quantization.e2e_qp.moe_experts import ScaleExperts
 
-    @staticmethod
-    def forward(ctx, xs, anchor, mod, li, counts):
-        from auto_round.algorithms.quantization.block_ap import kernels as K
-
-        out = xs.new_empty(xs.shape)
-        s0 = 0
-        for l, c in zip(li, counts):
-            wg, wu, wd = mod.weights(K, l, xs.dtype)
-            x = xs[s0 : s0 + c]
-            out[s0 : s0 + c] = F.linear(F.silu(F.linear(x, wg)) * F.linear(x, wu), wd)
-            s0 += c
-        ctx.save_for_backward(xs)
-        ctx.mod, ctx.li, ctx.counts = mod, li, counts
-        return out
-
-    @staticmethod
-    def backward(ctx, gy):
-        from auto_round.algorithms.quantization.block_ap import kernels as K
-
-        (xs,) = ctx.saved_tensors
-        mod = ctx.mod
-        gy = gy.to(xs.dtype)
-        gx = torch.empty_like(xs)
-        I, H = mod.inter, mod.hidden
-        s0 = 0
-        for l, c in zip(ctx.li, ctx.counts):
-            wg, wu, wd = mod.weights(K, l, xs.dtype)
-            x, go = xs[s0 : s0 + c], gy[s0 : s0 + c]
-            hg, hu = F.linear(x, wg), F.linear(x, wu)
-            a = F.silu(hg) * hu
-            ga = (go @ wd).float()
-            gwd = go.t() @ a
-            S, G, P = mod.s_slot, mod.grad[mod.cur_layer], mod.packed
-            cb, gs = mod.cbits, mod.gs
-            G[l, 2] += (
-                K.dq_backward(gwd, P[l, 2].view(H, I * cb // 8), mod.z_d, cb, gs, I) * S[l, 2].view(H, -1)
-            ).view(-1)
-            hgf = hg.float()
-            sg = torch.sigmoid(hgf)
-            ghu = (ga * hgf * sg).to(xs.dtype)
-            ghg = (ga * hu.float() * sg * (1 + hgf * (1 - sg))).to(xs.dtype)
-            gx[s0 : s0 + c] = ghg @ wg + ghu @ wu
-            G[l, 0] += (
-                K.dq_backward(ghg.t() @ x, P[l, 0].view(I, H * cb // 8), mod.z_gu, cb, gs, H) * S[l, 0].view(I, -1)
-            ).view(-1)
-            G[l, 1] += (
-                K.dq_backward(ghu.t() @ x, P[l, 1].view(I, H * cb // 8), mod.z_gu, cb, gs, H) * S[l, 1].view(I, -1)
-            ).view(-1)
-            s0 += c
-        return gx, None, None, None, None
-
-
-class EPQuantExperts(nn.Module):
-    """One layer's routed experts. Expert e belongs to rank e % world; only its owner holds its integers (a view of the
-    slot) and log|s|."""
-
-    def __init__(
-        self, layer_idx: int, num_experts: int, hidden: int, inter: int, n_own: int, store, bits: int, gs: int
-    ):
-        super().__init__()
-        self.layer_idx = layer_idx
-        self.bits, self.gs = int(bits), int(gs)
-        self.cbits = 2 if bits <= 2 else 4 if bits <= 4 else 8
-        self.num_experts, self.hidden, self.inter, self.n_own = num_experts, hidden, inter, n_own
-        self.store = store  # the training state (theta / sign / grad) lives in the student, across layers
-        self.packed = None  # [n_own, 3, I*H*cbits/8] uint8 (a view of the slot)
-        self.s_slot = None  # [n_own, 3, I*H/gs] fp32: this layer's scales (rebuilt from theta when the layer is used)
-        self.cur_layer = layer_idx
-        self.z_gu = zoff_for((inter, hidden // self.gs), 2 ** (self.bits - 1))
-        self.z_d = zoff_for((hidden, inter // self.gs), 2 ** (self.bits - 1))
-        self.anchor = torch.zeros((), device=DEV, requires_grad=True)
-
-    @property
-    def grad(self):
-        return self.store.e_grad
-
-    def weights(self, K, l, dtype):
-        I, H = self.inter, self.hidden
-        P, S = self.packed, self.s_slot
-        cb, gs = self.cbits, self.gs
-        wg = K.dq_forward(P[l, 0].view(I, H * cb // 8), self.z_gu, S[l, 0].view(I, -1), cb, gs, H, out_dtype=dtype)
-        wu = K.dq_forward(P[l, 1].view(I, H * cb // 8), self.z_gu, S[l, 1].view(I, -1), cb, gs, H, out_dtype=dtype)
-        wd = K.dq_forward(P[l, 2].view(H, I * cb // 8), self.z_d, S[l, 2].view(H, -1), cb, gs, I, out_dtype=dtype)
-        return wg, wu, wd
-
-    def _local(self, x, eid):
-        if x.shape[0] == 0:
-            return x * 0
-        eid_sorted, perm = torch.sort(eid, stable=True)
-        ids, counts = torch.unique_consecutive(eid_sorted, return_counts=True)
-        ids, counts = ids.tolist(), counts.tolist()
-        for e in ids:
-            if e % WORLD != RANK:
-                raise RuntimeError(f"rank {RANK} received rows for expert {e}")
-        li = [e // WORLD for e in ids]
-        ys = LocalExpertsFn.apply(x.index_select(0, perm), self.anchor, self, li, counts)
-        return torch.zeros_like(ys).index_copy(0, perm, ys)
-
-    def forward(self, hidden_states, top_k_index, top_k_weights):
-        from auto_round.algorithms.quantization.block_ap.expert_parallel import _a2a_counts, _a2a_plain, _a2a_rows
-
-        shape = hidden_states.shape
-        hs = hidden_states.reshape(-1, shape[-1])
-        idx = top_k_index.reshape(-1, top_k_index.size(-1))
-        wts = top_k_weights.reshape(-1, top_k_weights.size(-1))
-        num_tokens, top_k = idx.shape
-        eid = idx.reshape(-1).to(torch.int64)
-        own = torch.remainder(eid, WORLD)
-        key = own * self.num_experts + eid
-        _, perm = torch.sort(key, stable=True)
-        send_counts = torch.bincount(own, minlength=WORLD)
-        recv_counts = _a2a_counts(send_counts, None)
-        counts = torch.stack([send_counts, recv_counts]).tolist()
-        send_splits, recv_splits = counts[0], counts[1]
-        n_recv = sum(recv_splits)
-        # deterministic gather and sum: an index_add (atomic) adds in a varying order, which the routing of 40 layers
-        # amplifies into losses that move by several % between runs on the same input. The rows sent are each token
-        # repeated top_k times, permuted by perm (the backward sums the top_k copies); the rows that come back are put
-        # in their (token, k) order and summed over k in fp32
-        x_send = hs.unsqueeze(1).expand(num_tokens, top_k, shape[-1]).reshape(-1, shape[-1]).index_select(0, perm)
-        e_send = eid.index_select(0, perm)
-        if torch.is_grad_enabled():
-            x_recv = _a2a_rows(x_send, n_recv, recv_splits, send_splits, None)
-        else:
-            x_recv = _a2a_plain(x_send, n_recv, recv_splits, send_splits, None)
-        e_recv = _a2a_plain(e_send, n_recv, recv_splits, send_splits, None)
-        y_recv = self._local(x_recv, e_recv)
-        if torch.is_grad_enabled():
-            y_back = _a2a_rows(y_recv, perm.numel(), send_splits, recv_splits, None)
-        else:
-            y_back = _a2a_plain(y_recv, perm.numel(), send_splits, recv_splits, None)
-        inv = torch.empty_like(perm)
-        inv[perm] = torch.arange(perm.numel(), device=perm.device)
-        y = y_back.index_select(0, inv).view(num_tokens, top_k, -1).float()
-        out = (y * wts.float().unsqueeze(-1)).sum(dim=1)
-        return out.reshape(shape).to(hidden_states.dtype)
+    sizes = (tcfg.num_experts, tcfg.hidden_size, tcfg.moe_intermediate_size)
+    return ScaleExperts(layer_idx, *sizes, 2, joined_silu_glu, store, bits, gs, RANK, WORLD, DEV)
 
 
 def quantized_names(W: Weights) -> list[str]:
@@ -755,7 +653,7 @@ class Student:
     """The student, streamed layer by layer: the integers of the dense linears and of the rank's experts on the host,
     read into two GPU slots."""
 
-    def __init__(self, ckpt: str, model: str, M, tcfg):
+    def __init__(self, ckpt: str, model: str, M, tcfg, fused: bool = False):
         from auto_round.algorithms.quantization.block_ap import kernels as K
         from auto_round.algorithms.quantization.block_ap.e2e import ct_layer_args
 
@@ -804,7 +702,7 @@ class Student:
         t0 = time.time()
         for i in range(self.L):
             lp = f"{PFX}layers.{i}."
-            layer = skeleton(M, tcfg, i)
+            layer = skeleton(M, tcfg, i, fused)
             mine = [n for n in qnames if n.startswith(lp) and ".mlp.experts." not in n]
             if layer.ple is not None:
                 layer.ple.ple_embedding.ngram_embedding = nn.Identity()
@@ -845,7 +743,7 @@ class Student:
             if layer.ple is not None:
                 self.ngram = ngram_lookup(model)
                 layer.ple.ple_embedding.ngram_embedding = self.ngram
-            layer.mlp.experts = EPQuantExperts(i, E, H, I, n_own, self, *self.e_scheme[i][:2])
+            layer.mlp.experts = quantized_experts(tcfg, i, self, *self.e_scheme[i][:2])
             layer.eval()
             self.layers.append(layer)
         tot = 0
@@ -869,8 +767,8 @@ class Student:
             bits, gs, cb = self.e_scheme[i]
             GN = self.e_gn[i]
             base_off = self.layer_off[i] + self.layer_bytes[i] - self.e_bytes[i]
-            hv = self.host[base_off : base_off + self.e_bytes[i]].view(n_own, 3, -1)
-            sc = torch.empty((n_own, 3, GN), dtype=torch.float32, device=DEV)
+            hv = self.host[base_off : base_off + self.e_bytes[i]].view(3, n_own, -1)
+            sc = torch.empty((3, n_own, GN), dtype=torch.float32, device=DEV)
             for li, e in enumerate(self.own):
                 for p, proj in enumerate(("gate_proj", "up_proj", "down_proj")):
                     n = f"{PFX}layers.{i}.mlp.experts.{e}.{proj}"
@@ -894,8 +792,8 @@ class Student:
                         if not torch.equal(ref, got):
                             raise RuntimeError(f"{n}: dequantization mismatch")
                         e_checked.add((bits, gs, p))
-                    hv[li, p].copy_(codes.reshape(-1))
-                    sc[li, p] = W.get(n + ".weight_scale").to(DEV).float().reshape(-1)
+                    hv[p, li].copy_(codes.reshape(-1))
+                    sc[p, li] = W.get(n + ".weight_scale").to(DEV).float().reshape(-1)
             if not bool((sc != 0).all()):
                 raise ValueError(f"layer {i}: zero expert scale")
             self.e_sign.append(torch.where(sc < 0, -1, 1).to(torch.int8) if bool((sc < 0).any()) else None)
@@ -929,7 +827,7 @@ class Student:
             q.packed = ct_codes_to_kernel(K, W.get(n + ".weight_packed"), bits, shape)
             set_module(mixer, n[len(mp) :], q)
             self.mixer_q.append(q)
-        self.mixer = mixer.eval()
+        self.mixer = fuse(mixer.eval()) if fused else mixer.eval()
         self.rotary = M.Qwen4MoeTextRotaryEmbedding(config=tcfg).to(DEV)
         # 4) two GPU slots
         mx = max(self.layer_bytes)
@@ -973,9 +871,9 @@ class Student:
             q.packed = slot[off : off + q.nbytes].view(q.out_features, -1)
         ex = self.layers[i].mlp.experts
         eo = self.layer_bytes[i] - self.e_bytes[i]
-        ex.packed = slot[eo : eo + self.e_bytes[i]].view(self.n_own, 3, -1)
+        ex.packed = slot[eo : eo + self.e_bytes[i]].view(3, self.n_own, -1)
         with torch.no_grad():
-            s = self.s_slots[k][: self.n_own * 3 * self.e_gn[i]].view(self.n_own, 3, -1)
+            s = self.s_slots[k][: self.n_own * 3 * self.e_gn[i]].view(3, self.n_own, -1)
             torch.exp(self.e_theta[i], out=s)
             if self.e_sign[i] is not None:
                 s.mul_(self.e_sign[i])
@@ -993,8 +891,9 @@ class Student:
         h = F.embedding(ids.cpu(), self.embed).to(DEV, non_blocking=True)
         return h.repeat(1, 1, self.tcfg.hc_count)
 
-    def forward_final(self, ids, ctx, stash=None):
-        """The forward without gradients (stash keeps each layer's input); returns the states before the mixer."""
+    def forward_final(self, ids, rows: dict, stash=None):
+        """The forward without gradients of rows joined end to end in ``ids`` [1, L] (``rows``: the layers' row_lengths
+        and row_kwargs; ``stash`` keeps each layer's input); returns the states before the mixer."""
         h = self.embed_ids(ids)
         with torch.no_grad():
             for i in range(self.L):
@@ -1002,22 +901,21 @@ class Student:
                 layer = self.use(i)
                 if stash is not None:
                     stash.append(h)
-                h = layer(h, **ctx)
+                h = layer(h, **rows)
                 self.release(i)
         return h
 
-    def backward_layers(self, stash, g, ctx):
+    def backward_layers(self, stash, g, rows: dict):
         for i in reversed(range(self.L)):
             self.prefetch(i - 1)
             layer = self.use(i)
-            x = stash[i]
+            x = stash.pop()
             if i > 0:
                 x.requires_grad_(True)
             with torch.enable_grad():
-                out = layer(x, **ctx)
+                out = layer(x, **rows)
             torch.autograd.backward(out, g)
             g = x.grad if i > 0 else None
-            stash[i] = None
             del out, x
             self.release(i)
 
@@ -1034,14 +932,13 @@ class ChunkedKL2(torch.autograd.Function):
         total = torch.zeros((), dtype=torch.float32, device=h_s.device)
         for st in range(0, n, chunk):
             sp = min(n, st + chunk)
-            ls = torch.mm(h_s[st:sp], w_s.t(), out_dtype=torch.float32).log_softmax(-1)
-            lt = torch.mm(h_t[st:sp].to(w_t.dtype), w_t.t(), out_dtype=torch.float32).log_softmax(-1)
-            pt = lt.exp()
-            total += (pt * (lt - ls)).sum()
+            z_s = torch.mm(h_s[st:sp], w_s.t(), out_dtype=torch.float32)
+            z_t = torch.mm(h_t[st:sp].to(w_t.dtype), w_t.t(), out_dtype=torch.float32)
+            kl, g = kl_terms(z_s, z_t, n, w_s.dtype, need)
+            total += kl
             if need:
-                gq = ls.exp_().sub_(pt).div_(n)
-                grad[st:sp] = (gq.to(w_s.dtype) @ w_s).to(grad.dtype)
-            del ls, lt, pt
+                grad[st:sp] = (g @ w_s).to(grad.dtype)
+            del z_s, z_t, g
         ctx.save_for_backward(grad)
         return total / n
 
@@ -1061,53 +958,67 @@ def span(rows: Rows, r: int, loss_positions: str):
 class Scorer:
     """Row KL (and its gradient) of the student against a reference cache."""
 
-    def __init__(self, student: Student, model: str, chunk: int):
+    def __init__(self, student: Student, model: str, chunk: int, stash_on_host: bool = False):
+        from auto_round.algorithms.quantization.e2e_qp.moe_experts import HostStash
+
         self.student, self.chunk = student, chunk
+        self.host_stash = HostStash() if stash_on_host else None
         Wb = Weights(model)
         self.w_t = Wb.get("lm_head.weight").to(DEV, BF16)
         del Wb
 
-    def row_kl(self, rows: Rows, cache: TeacherCache, r: int, loss_positions: str, grad: bool, scale: float = 1.0):
+    def rows_kl(
+        self, rows: Rows, cache: TeacherCache, rs: list[int], loss_positions: str, grad: bool, scale: float = 1.0
+    ) -> list[float]:
+        """The KL of each row of ``rs``, run end to end in one forward. ``grad``: also the backward of ``scale`` x their
+        sum. Every rank must call this the same number of times (expert parallel)."""
+        from auto_round.algorithms.quantization.e2e_qp.moe_experts import ScaleExperts
+
         st, M, tcfg = self.student, self.student.M, self.student.tcfg
-        ids = rows.row(r).to(DEV)
-        ctx = make_ctx(M, tcfg, st.rotary, ids)
-        a, b = span(rows, r, loss_positions)
-        h_t = cache.view(r)[a:b].to(DEV, non_blocking=True)
-        # the n-gram rows: the cache's when it has them (no table read); otherwise read in the forward and the copy
-        # reused when the backward recomputes
-        ng_buf = None
-        st.ngram.override = cache.ngram_view(r)
-        st.ngram.sink = None
-        if st.ngram.override is None and grad:
-            ng_buf = torch.empty(
-                (ids.shape[1], (tcfg.ngram_size - 1) * tcfg.heads_per_ngram * st.ngram.dim), dtype=BF16
-            )
-            st.ngram.sink = ng_buf
-        if not grad:
-            IndexerReplay.mode = None
-            h = st.forward_final(ids, ctx)
-            with torch.no_grad():
-                f = st.mixer(h)[0][a:b]
-                return float(ChunkedKL2.apply(f, h_t, st.head, self.w_t, self.chunk))
-        stash = []
-        IndexerReplay.cache.clear()
-        IndexerReplay.mode = "record"
-        h = st.forward_final(ids, ctx, stash)
-        if ng_buf is not None:
-            st.ngram.sink, st.ngram.override = None, ng_buf
-        x = h.detach().requires_grad_(True)
-        with torch.enable_grad():
-            f = st.mixer(x)[0][a:b]
-            loss = ChunkedKL2.apply(f, h_t, st.head, self.w_t, self.chunk)
-            (loss * scale).backward()
-        g = x.grad
-        del x, f, h
-        IndexerReplay.mode = "replay"
-        st.backward_layers(stash, g, ctx)
-        IndexerReplay.mode = None
-        IndexerReplay.cache.clear()
-        st.ngram.override = st.ngram.sink = None
-        return float(loss.detach())
+        lens = [int(rows.lengths[r]) for r in rs]
+        ids = [rows.row(r).to(DEV) for r in rs]
+        joined = dict(row_lengths=lens, row_kwargs=[make_ctx(M, tcfg, st.rotary, i) for i in ids])
+        spans, o = [], 0
+        for r, n in zip(rs, lens):
+            a, b = span(rows, r, loss_positions)
+            spans.append((o + a, o + b, cache.view(r)[a:b]))
+            o += n
+        ids = torch.cat(ids, dim=1)
+
+        def kls(f):
+            for a, b, h_t in spans:
+                yield ChunkedKL2.apply(f[a:b], h_t.to(DEV, non_blocking=True), st.head, self.w_t, self.chunk)
+
+        # the n-gram rows: the cache's when it has them (no table read); otherwise read in the forward and kept for the
+        # recomputing backward
+        st.ngram.feed([cache.ngram_view(r) for r in rs])
+        try:
+            if not grad:
+                h = st.forward_final(ids, joined)
+                with torch.no_grad():
+                    return torch.stack(list(kls(st.mixer(h)[0]))).tolist()
+            stash = []
+            if self.host_stash is not None:
+                stash = self.host_stash
+                stash.reserve((1, sum(lens), tcfg.hidden_size * tcfg.hc_count), st.L)
+            IndexerReplay.cache.clear()
+            ScaleExperts.routes.clear()
+            IndexerReplay.mode = ScaleExperts.routes_mode = "record"
+            h = st.forward_final(ids, joined, stash)
+            x = h.detach().requires_grad_(True)
+            with torch.enable_grad():
+                losses = torch.stack(list(kls(st.mixer(x)[0])))
+                (losses.sum() * scale).backward()
+            g = x.grad
+            del x, h
+            IndexerReplay.mode = ScaleExperts.routes_mode = "replay"
+            st.backward_layers(stash, g, joined)
+            return losses.detach().tolist()
+        finally:
+            IndexerReplay.mode = ScaleExperts.routes_mode = None
+            IndexerReplay.cache.clear()
+            ScaleExperts.routes.clear()
+            st.ngram.feed(None)
 
 
 # ------------------------------------------------------------------ evaluation
@@ -1118,9 +1029,12 @@ def evaluate_kld_qwen4(
     limit: int | None = None,
     cache_dir: str | None = None,
     chunk: int = 256,
+    micro_tokens: int = 0,
 ) -> dict:
     """``auto_round eval --kld_dataset`` for Qwen4-MoE (under torchrun): each dataset's reference states come from
-    cache_dir/<label> (filled first when it does not exist), then the student scores its rows."""
+    cache_dir/<label> (filled first when it does not exist), then the student scores its rows (``micro_tokens``: joined
+    into forwards of up to this many tokens; 0: one by one)."""
+    from auto_round.algorithms.quantization.e2e_qp.moe_experts import share_rows
     from auto_round.eval.kld import KLDAccumulator
 
     if not cache_dir:
@@ -1134,7 +1048,7 @@ def evaluate_kld_qwen4(
         n = min(limit, rows[label].n) if limit else rows[label].n
         if n % WORLD:
             raise ValueError(f"{label}: {n} rows do not split over {WORLD} ranks (every rank must run as many rows)")
-        caches[label] = open_reference_cache(ref_model, rows[label], os.path.join(cache_dir, label))
+        caches[label] = open_reference_cache(ref_model, rows[label], os.path.join(cache_dir, label), 0.0, micro_tokens)
     tcfg = text_config(ckpt)
     t0 = time.time()
     student = Student(ckpt, ref_model, M, tcfg)
@@ -1152,9 +1066,11 @@ def evaluate_kld_qwen4(
         n = min(limit, R.n) if limit else R.n
         loss_positions = "response" if R.prompt_lens is not None else "all"
         t0 = time.time()
-        mine = list(range(n))[RANK::WORLD]
-        vals = {r: scorer.row_kl(R, cache, r, loss_positions, grad=False) for r in mine}
-        npos = {r: span(R, r, loss_positions)[1] - span(R, r, loss_positions)[0] for r in mine}
+        vals = {}
+        for packs in share_rows(list(range(n)), R.lengths, WORLD, micro_tokens):
+            mine = packs[RANK]
+            vals.update(zip(mine, scorer.rows_kl(R, cache, mine, loss_positions, grad=False)))
+        npos = {r: span(R, r, loss_positions)[1] - span(R, r, loss_positions)[0] for r in vals}
         parts = [None] * WORLD
         if WORLD > 1:
             dist.all_gather_object(parts, (vals, npos))
@@ -1242,7 +1158,6 @@ DENSE_ONLY = {
     "cache_batch": 8,
     "student_from_ct": False,
     "embed_on_host": False,
-    "fused_norm": True,
     "ckpt_layers": "all",
     "calib_lens": "auto",
     "calib_meta": "auto",
@@ -1270,10 +1185,14 @@ def train_scales_qwen4(cfg, ckpt: str, output_dir: str | None = None) -> dict | 
     rows = Rows(cfg.dataset, cfg.nsamples)
     t0 = time.time()
     if cfg.cache_only:
-        fill_reference_cache(cfg.teacher_model, rows, cfg.teacher_cache, cfg.teacher_chunk_gib)
+        fill_reference_cache(
+            cfg.teacher_model, rows, cfg.teacher_cache, cfg.teacher_chunk_gib, True, cfg.micro_tokens, cfg.fused_norm
+        )
         barrier()
         return None
-    cache = open_reference_cache(cfg.teacher_model, rows, cfg.teacher_cache, cfg.teacher_chunk_gib)
+    cache = open_reference_cache(
+        cfg.teacher_model, rows, cfg.teacher_cache, cfg.teacher_chunk_gib, cfg.micro_tokens, cfg.fused_norm
+    )
     t_teacher = time.time() - t0
     IndexerReplay.install(M)
     tcfg = text_config(ckpt)
@@ -1299,12 +1218,14 @@ def train_scales_qwen4(cfg, ckpt: str, output_dir: str | None = None) -> dict | 
     if cfg.max_steps:
         total_steps = min(total_steps, cfg.max_steps)
     log(
-        f"train {len(train)} rows, val {len(val)}, accum {cfg.accum} ({cfg.accum // WORLD} micro steps), "
+        f"train {len(train)} rows, val {len(val)}, accum {cfg.accum}, "
+        f"rows joined up to {cfg.micro_tokens} tokens per forward, "
         f"{steps_per_epoch} steps/epoch, total {total_steps}"
     )
 
-    student = Student(ckpt, cfg.teacher_model, M, tcfg)
-    scorer = Scorer(student, cfg.teacher_model, cfg.kl_chunk)
+    student = Student(ckpt, cfg.teacher_model, M, tcfg, cfg.fused_norm)
+    scorer = Scorer(student, cfg.teacher_model, cfg.kl_chunk, cfg.stash_on_host)
+    from auto_round.algorithms.quantization.e2e_qp.moe_experts import share_rows
     from auto_round.algorithms.quantization.e2e_qp.policy import lr_groups
 
     plan = policy["lr_plan"]
@@ -1340,12 +1261,12 @@ def train_scales_qwen4(cfg, ckpt: str, output_dir: str | None = None) -> dict | 
         f"(lr {e_lr}); cuda {torch.cuda.memory_allocated() / 2**30:.1f} GiB"
     )
 
-    def row_kl(r, grad, scale=1.0):
-        return scorer.row_kl(rows, cache, r, cfg.loss_positions, grad, scale)
+    def rows_kl(rs, grad, scale=1.0):
+        return scorer.rows_kl(rows, cache, rs, cfg.loss_positions, grad, scale)
 
     def held_out():
-        mine = val[RANK::WORLD]
-        vals = [row_kl(r, grad=False) for r in mine]
+        shares = share_rows(val, rows.lengths, WORLD, cfg.micro_tokens)
+        vals = [v for packs in shares for v in rows_kl(packs[RANK], False)]
         t = torch.tensor([sum(vals), float(len(vals))], device=DEV, dtype=torch.float64)
         if WORLD > 1:
             dist.all_reduce(t)
@@ -1381,11 +1302,9 @@ def train_scales_qwen4(cfg, ckpt: str, output_dir: str | None = None) -> dict | 
             order = train[:]
             ep_rng.shuffle(order)
         batch, order = order[: cfg.accum], order[cfg.accum :]
-        batch = sorted(batch, key=lambda r: -int(rows.lengths[r]))  # the ranks' rows of a micro step of similar length
         loss_sum = 0.0
-        for m in range(cfg.accum // WORLD):
-            r = batch[m * WORLD + RANK]
-            loss_sum += row_kl(r, grad=True, scale=1.0 / len(batch))
+        for packs in share_rows(batch, rows.lengths, WORLD, cfg.micro_tokens):
+            loss_sum += sum(rows_kl(packs[RANK], grad=True, scale=1.0 / len(batch)))
         grads = [p.grad if p.grad is not None else torch.zeros_like(p) for p in dense_thetas]
         flat = torch.cat([g.reshape(-1) for g in grads] + [torch.tensor([loss_sum], device=DEV)])
         if WORLD > 1:
@@ -1487,6 +1406,8 @@ def train_scales_qwen4(cfg, ckpt: str, output_dir: str | None = None) -> dict | 
             "epochs": cfg.epochs,
             "steps": total_steps,
             "steps_per_epoch": steps_per_epoch,
+            "micro_tokens": cfg.micro_tokens,
+            "stash_on_host": cfg.stash_on_host,
             "clip_grad": cfg.clip_grad,
             "min_lr_factor": cfg.min_lr_factor,
             "seed": cfg.seed,
@@ -1525,7 +1446,7 @@ def dump_scales(student: Student, directory: Path) -> None:
             for li, e in enumerate(student.own):
                 for p, proj in enumerate(("gate_proj", "up_proj", "down_proj")):
                     shp = (student.I, -1) if p < 2 else (student.H, -1)
-                    mine[f"{PFX}layers.{i}.mlp.experts.{e}.{proj}.weight_scale"] = s[li, p].view(shp).contiguous()
+                    mine[f"{PFX}layers.{i}.mlp.experts.{e}.{proj}.weight_scale"] = s[p, li].view(shp).clone()
         if RANK == 0:
             for q in student.dense_params():
                 mine[q.name + ".weight_scale"] = q.scale().detach().to(q.scale_dtype).cpu().contiguous()

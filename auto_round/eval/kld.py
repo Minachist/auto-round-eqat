@@ -495,12 +495,14 @@ def evaluate_kld(
     micro_tokens: int = 0,
 ) -> dict:
     """{label: summary} of a quantized checkpoint against its reference model (see the module doc).
-    ``micro_tokens``: Mistral 5: rows joined into forwards of up to this many tokens (0: one row each)."""
+    ``micro_tokens``: Qwen4-MoE and Mistral 5: rows joined into forwards of up to this many tokens (0: one row each)."""
     ckpt = resolve_checkpoint(model)
     if model_type(ref_model) == "qwen4_moe":
         from auto_round.algorithms.quantization.e2e_qp.qwen4_moe import evaluate_kld_qwen4
 
-        return evaluate_kld_qwen4(ckpt, ref_model, datasets, limit=limit, cache_dir=cache_dir, chunk=chunk)
+        return evaluate_kld_qwen4(
+            ckpt, ref_model, datasets, limit=limit, cache_dir=cache_dir, chunk=chunk, micro_tokens=micro_tokens
+        )
     if model_type(ref_model) == "mistral_large5":
         from auto_round.algorithms.quantization.e2e_qp.mistral_large5 import evaluate_kld_ml5
 
