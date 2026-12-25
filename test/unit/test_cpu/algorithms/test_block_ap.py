@@ -216,7 +216,14 @@ def test_config_defaults_follow_the_paper():
     assert BlockAPConfig().adam_eps == 1e-8 and BlockAPConfig().zero_eps() == 1e-8
     assert BlockAPConfig(adam_eps=1e-12).zero_eps() == 1e-12
     assert BlockAPConfig(zero_eps=1e-15).zero_eps() == 1e-15 and BlockAPConfig(zero_eps=1e-15).adam_eps == 1e-8
-    for bad in ({"zero_lr": -1.0}, {"scale_init": 0.0}, {"scale_init": 1.5}, {"adam_eps": 0.0}, {"zero_eps": 0.0}):
+    for bad in (
+        {"zero_lr": -1.0},
+        {"scale_init": 0.0},
+        {"scale_init": 1.5},
+        {"scale_init": "mse"},
+        {"adam_eps": 0.0},
+        {"zero_eps": 0.0},
+    ):
         with pytest.raises(ValueError):
             BlockAPConfig(**bad)
     for bad in ({"param_mode": "x"}, {"loss_type": "x"}, {"select": "x"}, {"ema_decay": 1.0}, {"weight_trust": -1}):
@@ -511,3 +518,26 @@ def test_e2e_auto_lr_table():
             e2e_auto_lr(*bad)
     with pytest.raises(ValueError):
         e2e_auto_lr(4, True, 128, mode="abs")
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("bits,sym", [(2, False), (3, True), (4, True), (4, False)])
+def test_searched_scale_rounds_better(device, bits, sym):
+    """``scale_init="search"``: the same latents, a scale that rounds every group at least as well as min/max."""
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("needs CUDA")
+    torch.manual_seed(0)
+    layer = nn.Linear(256, 48, bias=False, device=device)
+    layer.weight.data.normal_(0, 0.02)
+    layer.bits, layer.group_size, layer.sym, layer.data_type, layer.scale_dtype = bits, 64, sym, "int", torch.float32
+    errors, wrappers = [], []
+    for init in (1.0, "search"):
+        w = WrapperLinearBlockAP(copy.deepcopy(layer), device=device, param_mode="relative", scale_init=init)
+        torch.testing.assert_close(w.master_weight(), layer.weight, rtol=1e-6, atol=1e-8)
+        errors.append((w.qdq_weight() - layer.weight).view(48, -1, 64).square().sum(-1).detach())
+        wrappers.append(w)
+    torch.testing.assert_close(wrappers[1].s0, wrappers[0].s0, rtol=0, atol=0)  # the unit of the learning rate
+    assert bool((torch.sign(wrappers[1].current_scale()) == torch.sign(wrappers[0].current_scale())).all())
+    # the factors tried do not hold 1.0 itself: a group may lose a little
+    assert float((errors[1] / errors[0]).max()) < 1.05
+    assert float(errors[1].sum() / errors[0].sum()) < {2: 0.75, 3: 0.9, 4: 0.97}[bits]

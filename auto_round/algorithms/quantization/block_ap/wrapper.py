@@ -66,7 +66,7 @@ class WrapperLinearBlockAP(torch.nn.Module):
         device: str | torch.device = "cpu",
         param_mode: str = "abs",
         init_source=None,
-        scale_init: float = 1.0,
+        scale_init: float | str = 1.0,
         fused_qdq: bool = False,
         **kwargs,
     ) -> None:
@@ -119,14 +119,16 @@ class WrapperLinearBlockAP(torch.nn.Module):
                 xmin, xmax = groups.amin(-1), groups.amax(-1)
                 scale = ((xmax - xmin) / self.qmax).clamp(SCALE_MIN, SCALE_MAX)
                 zero_point = (-(xmin / scale)).clamp(-1e4, 1e4).round()
-                if scale_init != 1.0:  # shrink the clipping window about 0, same zero point
+                if scale_init not in (1.0, "search"):  # shrink the clipping window about 0, same zero point
                     scale = (scale * float(scale_init)).clamp(SCALE_MIN, SCALE_MAX)
 
         if init_source is not None:
             master, scale, zero_point = self._init_from(init_source, orig_layer)
             groups = master.view(out_features, in_features // group_size, group_size)
-        # |initial scale| per group: the grid step "relative" mode and weight_trust measure in
+        # |min/max scale| per group: the grid step "relative" mode and weight_trust measure in
         self.register_buffer("s0", scale.abs().contiguous(), persistent=False)
+        if scale_init == "search" and init_source is None:
+            scale = self._search_scale(master, scale, zero_point)
         if param_mode == "abs":
             self.weight = torch.nn.Parameter(master)
             self.scale = torch.nn.Parameter(scale.contiguous())
@@ -154,6 +156,18 @@ class WrapperLinearBlockAP(torch.nn.Module):
         self._released = None  # (shape, dtype, device) of the original weight after release_orig_weight()
         self._pair = None  # an expert's gate_proj: gate and up as one matrix (expert_parallel._joined)
         self._tokens = None  # (the tokens of the next forward that are not padding, its shape) (token_pack.TokenPack)
+
+    @torch.no_grad()
+    def _search_scale(self, master, scale, zero_point):
+        """The scale of each group, as a multiple of the min/max scale, that rounds its weights with the least squared
+        error: at few bits, a narrower window with some weights clipped."""
+        from auto_round.algorithms.quantization.block_ap.scale_search import search_scale
+
+        low, high = kernels.grid_range(self.bits, self.sym)
+        zero = None if zero_point is None else zero_point.round().clamp(0, self.qmax)
+        # W2's best windows are the narrowest: 0.35 to 0.6 of the min/max one
+        found = search_scale(master, scale, zero, low, high, self.group_size, 0.3 if self.bits <= 2 else 0.45)
+        return torch.where(found < 0, found.clamp(max=-SCALE_MIN), found.clamp(min=SCALE_MIN))
 
     @torch.no_grad()
     def _init_from(self, init_source, orig_layer):

@@ -91,7 +91,7 @@ The Block-AP options:
 | `--bap_auto_lr_constant` | 0.084 | The constant of the automatic weight learning rate. |
 | `--bap_weight_lr_bits`, `--bap_epochs_bits` | | `BITS:VALUE[,...]`: per bit width, for a mixed `--layer_config`. A block takes the epochs of its lowest-bit linear. |
 | `--bap_zero_lr`, `--bap_zero_eps` | | Learning rate and AdamW eps of the zero points alone. |
-| `--bap_scale_init` | 1.0 | Start the scale at this factor of the min/max scale (asymmetric only). |
+| `--bap_scale_init` | 1.0 | Start the scale at this factor of the min/max scale (asymmetric only). `search`: start each group at the factor that rounds its weights with the least squared error, instead of letting the training shrink the min/max window step by step. |
 | `--bap_adam_eps` | 1e-15 (`relative`), 1e-8 (`abs`) | AdamW eps. The block loss is a mean over many outputs, so the gradients are small. An eps of 1e-8 can damp the updates. |
 | `--bap_min_lr_factor` | 20 | The cosine schedules end at lr / this value. |
 | `--bap_clip_grad` | 0.3 | Maximum gradient norm (0 or less: no clipping). |

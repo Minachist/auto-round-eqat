@@ -129,7 +129,9 @@ class BlockAPConfig(SignRoundConfig):
             (its gradient comes from the clipped weights only).
         scale_init: The scale starts at ``scale_init`` x the min/max scale with the min/max zero
             point, i.e. the clipping window shrunk about 0 (1.0: EfficientQAT's min/max init).
-            Asymmetric quantization only; ignored with ``init_from``.
+            Asymmetric quantization only. "search": each group starts at the multiple of its min/max scale
+            that rounds its weights with the least squared error (either symmetry; the zero point stays).
+            Ignored with ``init_from``.
         min_lr_factor: The cosine schedules end at ``lr / min_lr_factor``.
         clip_grad: Max global gradient norm; <= 0 disables clipping.
         weight_decay: AdamW weight decay for every group.
@@ -206,7 +208,7 @@ class BlockAPConfig(SignRoundConfig):
         quant_lr: float | str | None = None,
         auto_lr_constant: float = AUTO_LR_CONSTANT,
         zero_lr: float | None = None,
-        scale_init: float = 1.0,
+        scale_init: float | str = 1.0,
         adam_eps: float | None = None,
         zero_eps: float | None = None,
         min_lr_factor: float = 20.0,
@@ -272,8 +274,8 @@ class BlockAPConfig(SignRoundConfig):
             adam_eps = 1e-15 if param_mode == "relative" else 1e-8
         if float(adam_eps) <= 0 or (zero_eps is not None and float(zero_eps) <= 0):
             raise ValueError("`adam_eps` and `zero_eps` must be > 0")
-        if not 0.0 < float(scale_init) <= 1.0:
-            raise ValueError("`scale_init` must be in (0, 1]")
+        if scale_init != "search" and not 0.0 < float(scale_init) <= 1.0:
+            raise ValueError("`scale_init` must be in (0, 1] or 'search'")
         if loss_type == "kl_full" and not loss_weights:
             raise ValueError("`loss_type='kl_full'` needs `loss_weights` (a .npy file of the C x C matrix A)")
         for name in ("lr", "minmax_lr", "enable_adam", "optimizer", "lora_rank", "enable_alg_ext"):
@@ -292,7 +294,7 @@ class BlockAPConfig(SignRoundConfig):
         self.quant_lr = quant_lr
         self.quant_lr_auto = bool(quant_auto)
         self.zero_lr_override = None if zero_lr is None else float(zero_lr)
-        self.scale_init = float(scale_init)
+        self.scale_init = scale_init if scale_init == "search" else float(scale_init)
         self.adam_eps = float(adam_eps)
         self.zero_eps_override = None if zero_eps is None else float(zero_eps)
         self.min_lr_factor = float(min_lr_factor)
@@ -382,8 +384,10 @@ class BlockAPConfig(SignRoundConfig):
             "--bap_scale_init",
             field="scale_init",
             default=1.0,
-            type=float,
-            help="Start the scale at this factor of the min/max scale (asymmetric only).",
+            type=lambda value: value if value == "search" else float(value),
+            metavar="FACTOR|search",
+            help="Start the scale at this factor of the min/max scale (asymmetric only), or 'search': per group the "
+            "factor that rounds the weights with the least squared error.",
         )
         add(
             "--bap_adam_eps",
