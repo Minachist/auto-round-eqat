@@ -103,6 +103,10 @@ The Block-AP options:
 | `--bap_init_from` | | Start from another pack-quantized compressed-tensors checkpoint of the same model. |
 | `--bap_fused_qdq`, `--bap_fused_norm` | on | The fused Triton kernels. |
 | `--bap_skip_padding` | on | Leave the padding after the end of a row out of the matrix products of dense blocks. The loss and the gradients stay the same. Needs the row lengths (`<rows>_len.npy`), and a model whose tokens do not see later ones. |
+| `--bap_token_share` | 1.0 | Share of the tokens in the loss of a training step. See [Fewer multiply-adds](#fewer-multiply-adds). |
+| `--bap_solve_writers` | 0 | Solve the projections that write to the residual stream after the training, from this share of the tokens (0: off). See [Fewer multiply-adds](#fewer-multiply-adds). |
+| `--bap_token_probes` | | Weigh the tokens by what their error counts for the final KL. See [Fewer multiply-adds](#fewer-multiply-adds). |
+| `--bap_sync_every` | 1 | `torchrun`, dense blocks: optimizer steps between two exchanges. See [Fewer multiply-adds](#fewer-multiply-adds). |
 | `--bap_expert_parallel` | `auto` | MoE experts under `torchrun`: each rank trains a share of the experts (`auto`), or every rank trains all of them (`off`). |
 | `--bap_train_router` | off | Train the MoE router weights. |
 | `--bap_adam_state_dtype` | `fp32` | `bf16` keeps the AdamW moments of the quantized weights in bf16 (stochastic rounding). |
@@ -163,6 +167,53 @@ per GPU, which is faster on short rows.
 * `--bap_tuned_blocks DIR` takes over the finished blocks of an interrupted run of the same settings. `DIR` holds
   the shards that run wrote. A block with all its tensors there is read back and not trained. Symmetric
   quantization only.
+
+## Fewer multiply-adds
+
+These options change the result, so all of them are off by default.
+
+### Stage 1
+
+Block-AP multiplies every weight with every token of the calibration rows twice to carry the BF16 and the quantized
+inputs from block to block, and three times per training pass (the forward, the gradient of the inputs and the
+gradient of the weights). With 2048 rows and 3 passes that makes 11 products per token, and most of them teach the
+block little.
+
+* `--bap_token_share S` takes the loss of a step from a share `S` of the tokens. They are drawn anew every step and
+  spread evenly along the rows. Only the linears that later tokens look back on (query, key and value of a linear
+  attention, key and value of an attention) still run on all tokens. The MLP, the gates and the output projections run
+  on the drawn ones, forward and backward. Which linears are which is found out per block, by following the gradient of
+  one token's output. In MoE blocks with expert parallelism the experts and the exchange between the ranks see only
+  the drawn tokens; this needs `--bap_micro_tokens`.
+* `--bap_solve_writers S` ends a block's training with a solve. The output projection of the attention and the down
+  projection of the MLP add to the residual stream, so the squared error of the block is a quadratic form of their
+  weights. One forward pass over the training rows gives its coefficients, summed over a share `S` of the tokens, and
+  coordinate descent then moves the integers and the scales to its minimum, starting from the trained ones. Dense
+  blocks only.
+* `--bap_train_fp none` leaves the norms as they are. Nothing in front of a block's first linears trains then, and the
+  gradient of their inputs is not computed.
+* `--bap_token_probes FILE` weighs the tokens by what their error counts for the final KL, and draws them in proportion.
+  This is very uneven: on Qwen3.5-0.8B a fifth of the tokens hold 70 to 80% of it. Measuring it takes a backward pass
+  through the whole model, but a linear function of a block's output predicts it. This command measures 64 rows and
+  fits one such function per block:
+
+  ```bash
+  python -m auto_round.algorithms.quantization.block_ap.sensitivity Qwen/Qwen3.5-0.8B \
+      --dataset calib-s1.npy --nsamples 64 --output probes.npz
+  ```
+
+* `--bap_sync_every N` is for `torchrun`. Once the products are fewer, the exchange of the weight gradients in every step
+  takes most of the time. With this option every rank takes `N` optimizer steps on its own rows, and then the ranks
+  average their weights. Dense blocks only; blocks with expert parallelism exchange every step.
+
+<!-- MEASURED -->
+
+### Stage 2
+
+`refine --grad_share S` computes the scale gradient of a linear from a share `S` of the tokens. They are drawn in every
+backward pass with a probability in proportion to their part in that gradient, so a quarter of the tokens gives nearly
+the same gradient. The forward pass and the gradients that travel between the layers keep all tokens. This leaves out
+about a fifth of the multiply-adds of stage 2. The routed experts of a MoE take all of their rows.
 
 ## Speed of stage 2 on Qwen4-MoE and Mistral 5
 
