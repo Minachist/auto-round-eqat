@@ -22,8 +22,8 @@ so the squared error to the reference output is a quadratic form of the weights,
 calibration rows gives all of its coefficients: ``H_ij = mean m_i^T m_j`` and ``G_i = mean e^T m_i``. (The MLP's reaction
 to a change of the attention's output is left out.) Gradient steps only sample that form; :func:`descent.descend`
 minimizes it over the integers and scales themselves, one linear after the other, each seeing what the others did. It
-starts from the trained state and changes an integer only where that lowers the error, so a short training followed by
-this reaches the error of a several times longer one. ``RIDGE`` keeps the weights from drifting off the original ones in
+starts from the trained state and changes an integer only where that lowers the error, so a shorter training followed by
+this reaches the error of a longer one. ``RIDGE`` keeps the weights from drifting off the original ones in
 directions the rows say little about.
 """
 

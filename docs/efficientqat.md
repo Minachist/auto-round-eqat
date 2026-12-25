@@ -25,6 +25,8 @@ implementation is a new one on top of AutoRound's block pipeline. The main diffe
 * Both stages run on several GPUs with `torchrun` (data parallel). MoE blocks can train their routed experts
   with expert parallelism.
 * The fake quantization and the RMSNorms of the Qwen3.5 family have fused Triton kernels.
+* Stage 1 can do with half to a quarter of the multiply-adds: the loss of a step from a share of the tokens, and a solve
+  for the projections that write to the residual stream ([Fewer multiply-adds](#fewer-multiply-adds)).
 * The calibration pools (block inputs and reference outputs) can be stored as int8 or in files.
 
 ## Requirements
@@ -170,9 +172,7 @@ per GPU, which is faster on short rows.
 
 ## Fewer multiply-adds
 
-These options change the result, so all of them are off by default.
-
-### Stage 1
+These options of stage 1 change the result, so all of them are off by default.
 
 Block-AP multiplies every weight with every token of the calibration rows twice to carry the BF16 and the quantized
 inputs from block to block, and three times per training pass (the forward, the gradient of the inputs and the
@@ -194,26 +194,23 @@ block little.
   gradient of their inputs is not computed.
 * `--bap_token_probes FILE` weighs the tokens by what their error counts for the final KL, and draws them in proportion.
   This is very uneven: on Qwen3.5-0.8B a fifth of the tokens hold 70 to 80% of it. Measuring it takes a backward pass
-  through the whole model, but a linear function of a block's output predicts it. This command measures 64 rows and
-  fits one such function per block:
+  through the model for every row, but a linear function of a block's output predicts it. This command measures 64 rows
+  and fits one such function per block:
 
   ```bash
-  python -m auto_round.algorithms.quantization.block_ap.sensitivity Qwen/Qwen3.5-0.8B \
+  python -m auto_round.algorithms.quantization.block_ap.sensitivity Qwen/Qwen3.5-4B \
       --dataset calib-s1.npy --nsamples 64 --output probes.npz
   ```
+
+  It leaves the first half of the blocks out (`--first_block`), whose tokens then all count the same. The blocks behind
+  them still even out a part of their errors. On Qwen3.5-4B weights in the first 8 blocks raised the KL. The model has
+  to fit on the devices of `--device_map`, together with the activations of one layer.
 
 * `--bap_sync_every N` is for `torchrun`. Once the products are fewer, the exchange of the weight gradients in every step
   takes most of the time. With this option every rank takes `N` optimizer steps on its own rows, and then the ranks
   average their weights. Dense blocks only; blocks with expert parallelism exchange every step.
 
 <!-- MEASURED -->
-
-### Stage 2
-
-`refine --grad_share S` computes the scale gradient of a linear from a share `S` of the tokens. They are drawn in every
-backward pass with a probability in proportion to their part in that gradient, so a quarter of the tokens gives nearly
-the same gradient. The forward pass and the gradients that travel between the layers keep all tokens. This leaves out
-about a fifth of the multiply-adds of stage 2. The routed experts of a MoE take all of their rows.
 
 ## Speed of stage 2 on Qwen4-MoE and Mistral 5
 
