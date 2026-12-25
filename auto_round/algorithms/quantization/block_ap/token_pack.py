@@ -210,9 +210,8 @@ class TokenPack:
         counts = None
         if importance is not None:
             counts = importance.to(device).index_select(0, valid)
-            lengths = torch.tensor([self.masks[i].numel() for i in samples])
-            row = torch.arange(len(samples)).repeat_interleave(lengths).to(device, non_blocking=True)
-            row = row.index_select(0, valid)
+            ends = list(itertools.accumulate(self.masks[i].numel() for i in samples))
+            row = torch.bucketize(valid, torch.tensor(ends, device=device), right=True)
             total = counts.new_zeros(len(samples)).index_add_(0, row, counts)
             tokens = counts.new_zeros(len(samples)).index_add_(0, row, torch.ones_like(counts))
             counts = counts * (tokens / total.clamp_min(1e-30)).index_select(0, row)
