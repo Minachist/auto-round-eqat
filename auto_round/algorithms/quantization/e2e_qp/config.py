@@ -54,9 +54,6 @@ class E2EQPConfig:
         stash_on_host: Qwen4-MoE and Mistral 5: keep the inputs of the layers, which the backward recomputes from, in
             page-locked host memory instead of on the GPU (layers x tokens x 2 bytes x the residual streams' width per
             rank).
-        grad_share: The share of the tokens that the scale gradient of a linear comes from, drawn in every backward in
-            proportion to the size of their part in it (``kernels.sample_products``). The forward and the gradients
-            that travel between the layers keep all tokens. Not for the routed experts, whose rows are few.
         kl_chunk: Positions per chunk of the full-vocabulary KL.
         teacher: Where the teacher's last hidden states come from: "ram" (computed once, kept on the host; one GPU),
             "online" (the BF16 model on each GPU), "stream" (its layers streamed from page-locked host memory).
@@ -102,7 +99,6 @@ class E2EQPConfig:
     val_every: int | None = None
     micro_tokens: int = 0
     stash_on_host: bool = False
-    grad_share: float = 1.0
     kl_chunk: int = 256
     teacher: str = "ram"
     teacher_cache: str | None = None
@@ -130,8 +126,6 @@ class E2EQPConfig:
             raise ValueError(f"loss_positions must be one of {LOSS_POSITIONS}, got {self.loss_positions!r}")
         if self.select not in (None, "last", "best"):
             raise ValueError(f"select must be 'last' or 'best', got {self.select!r}")
-        if not 0 < self.grad_share <= 1:
-            raise ValueError(f"grad_share must be in (0, 1], got {self.grad_share}")
         if isinstance(self.lr, str):
             self.lr = "auto" if self.lr.strip().lower() == "auto" else float(self.lr)
         if self.lr is None and self.mode == "log":

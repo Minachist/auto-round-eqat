@@ -1228,8 +1228,6 @@ def train_scales_qwen4(cfg, ckpt: str, output_dir: str | None = None) -> dict | 
     from auto_round.algorithms.quantization.e2e_qp.moe_experts import share_rows
     from auto_round.algorithms.quantization.e2e_qp.policy import lr_groups
 
-    for q in student.dense_params():
-        q.grad_share = cfg.grad_share
     plan = policy["lr_plan"]
     lr_bits = {b: c.lr for b, c in sorted(plan.items())}
     unplanned = sorted({q.bits for q in student.dense_params()} | {s[0] for s in student.e_scheme})
