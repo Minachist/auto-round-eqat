@@ -221,6 +221,27 @@ def test_the_solve_lowers_the_error_as_it_says(bits, sym):
         assert torch.equal(exported.round().view_as(q), q)
 
 
+def test_a_writer_whose_inputs_are_all_zero_goes_to_its_original_weights():
+    block, wrappers = _build(4, True)
+    a, b = wrappers["out_proj"], wrappers["down_proj"]
+
+    def distance(w):
+        q, scale = w.grid_state()
+        weight = w.orig_layer.weight.float().view(w.out_features, -1, w.group_size)
+        return float((q.view_as(weight) * scale.unsqueeze(-1) - weight).norm())
+
+    before = distance(b)
+    form = writers.WritersForm([a, b])
+    with torch.no_grad():
+        for w, x in ((a, _rows(8)[..., : a.in_features]), (b, torch.zeros(8, T, b.in_features, device=DEV))):
+            w(x.to(torch.bfloat16))
+        out = torch.randn(8, T, H, device=DEV)
+        form.add(out, out + 0.1, torch.arange(8 * T, device=DEV))
+    form.close()
+    form.solve()
+    assert 0 < distance(b) <= before and torch.isfinite(a.grid_state()[1]).all()
+
+
 def test_the_joint_form_is_that_of_the_joined_inputs():
     """Two linears that add to one output are one linear of their inputs side by side."""
     block, wrappers = _build(4, True)

@@ -133,7 +133,7 @@ class WritersForm:
                 for j in range(count):
                     if j != i:
                         C -= (now[j] - start[j]) @ self._between(j, i)
-                lam = ridge * H.diagonal().mean()
+                lam = (ridge * H.diagonal().mean()).clamp_min(1e-20)  # inputs that are all 0: round the original
                 H.diagonal().add_(lam)
                 C.add_(w.orig_layer.weight.to(H.device, torch.float32), alpha=float(lam))
                 scale = states[i][1]
