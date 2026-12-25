@@ -190,28 +190,56 @@ def test_the_solve_lowers_the_error_as_it_says(bits, sym):
 
     found = writers.find_writers(block, ws, H)
     assert [n for n, _ in found] == ["out_proj", "mlp.down_proj"]
-    before = [error()]
-    for name, wrapper in found:
-        form = writers.WriterForm(wrapper)
+    layers = [w for _, w in found]
+
+    def solve(those, **kw):
+        form = writers.WritersForm(those)
         with torch.no_grad():
             form.add(block(x), ref, every)
         form.close()
-        done = form.solve(ridge=0.01)
-        wrapper.refresh()
-        before.append(error())
-        assert done["before"] == pytest.approx(before[-2], rel=2e-2)
-        assert before[-1] < before[-2] and 0 < done["changed"] < 0.6
-        if name == "mlp.down_proj":  # the form of the last writer is exact
-            assert done["after"] == pytest.approx(before[-1], rel=5e-2)
-        # what is exported is what was solved
-        q, scale = wrapper.grid_state()
-        assert torch.allclose(scale, scale.to(wrapper.scale_dtype).float(), rtol=1e-6)  # kept as its logarithm
-        wrapper.disable_cache()
-        layer = wrapper.unwrapper()
+        done = form.solve(ridge=0.01, **kw)
+        for w in those:
+            w.refresh()
+        return done
+
+    start = error()
+    one = solve(layers[1:])  # nothing follows the last writer: its form is exact
+    after = error()
+    assert one["before"] == pytest.approx(start, rel=2e-2) and one["after"] == pytest.approx(after, rel=5e-2)
+    assert after < start and 0 < one["changed"][0] < 0.6
+    both = solve(layers)
+    assert both["before"] == pytest.approx(after, rel=2e-2)
+    assert error() < after and both["after"] < after
+    assert error() < 0.8 * start
+    for w in layers:  # what is exported is what was solved
+        q, scale = w.grid_state()
+        assert torch.allclose(scale, scale.to(w.scale_dtype).float(), rtol=1e-6)  # kept as its logarithm
+        w.disable_cache()
+        layer = w.unwrapper()
         exported = layer.weight.float().view(H, -1, 64) / layer.scale.to(DEV).float().unsqueeze(-1)
         assert torch.equal(exported.round().view_as(q), q)
-        wrapper.enable_cache()
-    assert before[-1] < 0.8 * before[0]
+
+
+def test_the_joint_form_is_that_of_the_joined_inputs():
+    """Two linears that add to one output are one linear of their inputs side by side."""
+    block, wrappers = _build(4, True)
+    a, b = wrappers["out_proj"], wrappers["down_proj"]
+    x = _rows(8)
+    seen = {}
+    hooks = [w.register_forward_pre_hook(lambda m, args, k=k: seen.__setitem__(k, args[0])) for k, w in (("a", a), ("b", b))]
+    form = writers.WritersForm([a, b])
+    with torch.no_grad():
+        out = block(x)
+        ref = out + 0.1 * torch.randn_like(out)
+        form.add(out, ref, torch.arange(8 * T, device=DEV))
+    form.close()
+    [h.remove() for h in hooks]
+    joined = torch.cat([seen["a"].reshape(-1, H), seen["b"].reshape(-1, 256)], dim=1).float()
+    want = joined.T @ joined
+    got = torch.cat([torch.cat([form._between(i, j) for j in range(2)], dim=1) for i in range(2)])
+    assert (got - want).norm() < 2e-2 * want.norm()
+    error = (ref - out).float().reshape(-1, H)
+    assert (torch.cat(form.G, dim=1) - error.T @ joined).norm() < 2e-2 * (error.T @ joined).norm()
 
 
 def _wrap_all(block, group_size=32):

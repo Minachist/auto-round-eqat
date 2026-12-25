@@ -659,45 +659,41 @@ class BlockAPQuantizer(SignRoundQuantizer):
         """Solve the linears that write to the block's output on this block's training samples (``writers.py``)."""
         from auto_round.algorithms.quantization.block_ap import writers
 
+        found = writers.find_writers(block, wrappers, int(outputs[0].shape[-1]))
+        if not found:
+            return ""
+        start = time.time()
         size = max(1, int(self.calibration_context.batch_size))
         plan = [samples[i : i + size] for i in range(0, len(samples), size)]
-        notes = []
-        for name, wrapper in writers.find_writers(block, wrappers, int(outputs[0].shape[-1])):
-            start = time.time()
-            form = writers.WriterForm(wrapper)
-            prefetcher = None
-            if _on_host(inputs) and _on_host(outputs):
-                prefetcher = _HostBatchPrefetcher(inputs, outputs, plan, device, loss_device)
-            try:
-                for k, indices in enumerate(plan):
-                    if prefetcher is not None:
-                        x, ref = prefetcher.get(k)
-                    else:
-                        x, ref = _gather_pair(inputs, outputs, indices, device, loss_device)
-                    counts = None if importance is None else importance(ref)
-                    weight = pack.draw(indices, device, writers.TOKEN_SHARE, counts)
-                    tokens = pack.drawn
-                    weight = None if counts is None else weight.index_select(0, tokens)
-                    with torch.no_grad():
-                        pred = self.block_forward.forward_batch(block, x, inputs, input_others, indices, device)
-                    form.add(pred, ref.to(pred.device), tokens, weight)
-            finally:
-                form.close()
+        form = writers.WritersForm([w for _, w in found])
+        prefetcher = None
+        if _on_host(inputs) and _on_host(outputs):
+            prefetcher = _HostBatchPrefetcher(inputs, outputs, plan, device, loss_device)
+        try:
+            for k, indices in enumerate(plan):
                 if prefetcher is not None:
-                    prefetcher.close()
-            if ddp:
-                form.reduce()
-            done = form.solve()
+                    x, ref = prefetcher.get(k)
+                else:
+                    x, ref = _gather_pair(inputs, outputs, indices, device, loss_device)
+                counts = None if importance is None else importance(ref)
+                weight = pack.draw(indices, device, writers.TOKEN_SHARE, counts)
+                tokens = pack.drawn
+                with torch.no_grad():
+                    pred = self.block_forward.forward_batch(block, x, inputs, input_others, indices, device)
+                form.add(pred, ref.to(pred.device), tokens, None if counts is None else weight.index_select(0, tokens))
+        finally:
+            form.close()
+            if prefetcher is not None:
+                prefetcher.close()
+        if ddp:
+            form.reduce()
+        done = form.solve()
+        for _, wrapper in found:
             wrapper.refresh()
-            notes.append((name.rpartition(".")[2], done, time.time() - start))
-        if not notes:
-            return ""
-        # the loss before each solve, measured on the way, and after the last one
-        losses = [done["before"] for _, done, _ in notes] + [notes[-1][1]["after"]]
         return (
-            f", solved {' and '.join(name for name, _, _ in notes)}: loss {' -> '.join(f'{v:.3e}' for v in losses)}, "
-            f"{' / '.join(format(done['changed'], '.1%') for _, done, _ in notes)} of the integers changed "
-            f"({sum(took for _, _, took in notes):.1f} s)"
+            f", solved {' and '.join(name.rpartition('.')[2] for name, _ in found)}: loss {done['before']:.3e} -> "
+            f"{done['after']:.3e}, {' / '.join(f'{c:.1%}' for c in done['changed'])} of the integers changed "
+            f"({time.time() - start:.1f} s)"
         )
 
     def _init_source(self):

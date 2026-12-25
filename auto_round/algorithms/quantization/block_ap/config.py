@@ -199,8 +199,8 @@ class BlockAPConfig(SignRoundConfig):
             queries, gates and output projection run on the drawn tokens. Dense blocks, ``loss_type="mse"``.
         solve_writers: After the training, solve the integers and scales of the linears that write to the block's output
             (the attention's output projection, then the MLP's down projection) by coordinate descent on the
-            calibration rows' squared error, which is a quadratic form of their weights (``writers.py``). Two forward
-            passes on a quarter of the tokens; about as much as a several times longer training gains.
+            calibration rows' squared error, which is a quadratic form of their weights (``writers.py``). One forward
+            pass on a quarter of the tokens; about as much as a several times longer training gains.
         token_probes: File of ``sensitivity.py``, fitted on a few rows of the same BF16 model: what the error of a token
             counts for the final KL, predicted from the reference output. The loss (and ``solve_writers``) weighs the
             tokens by its square root and draws them in proportion. Needs ``token_share`` < 1.
