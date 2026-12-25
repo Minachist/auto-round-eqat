@@ -84,7 +84,6 @@ class _Fit:
     def __init__(self, size: int, device):
         self.xx = torch.zeros(size, size, dtype=torch.float64, device=device)
         self.xt = torch.zeros(size, dtype=torch.float64, device=device)
-        self.rows = []  # (features on the host, log sensitivity) of the rows kept for the report
 
     def add(self, x: torch.Tensor, target: torch.Tensor) -> None:
         x = x.double()
@@ -97,18 +96,56 @@ class _Fit:
         return torch.linalg.solve(xx, self.xt)
 
 
-def _label_gradient(head, hidden: torch.Tensor, chunk: int = 256) -> torch.Tensor:
-    """``d sum_t -log p_t(y_t) / d hidden`` for labels drawn from the model's own next-token distributions."""
+def _label_gradient(tail, hidden: torch.Tensor, chunk: int = 256) -> torch.Tensor:
+    """``d sum_t -log p_t(y_t) / d hidden`` for the last layer's output [1, tokens, hidden], ``tail`` the final norm and
+    the head, and labels drawn from the model's own next-token distributions."""
     grads = []
-    for part in hidden.detach().split(chunk):
+    for part in hidden.detach().split(chunk, dim=1):
         part = part.requires_grad_(True)
         with torch.enable_grad():
-            logp = head(part).float().log_softmax(-1)
+            logp = tail(part)[0].float().log_softmax(-1)
             with torch.no_grad():
                 label = torch.multinomial(logp.exp(), 1)
             (grad,) = torch.autograd.grad(-logp.gather(1, label).sum(), part)
         grads.append(grad)
-    return torch.cat(grads)
+    return torch.cat(grads, dim=1)
+
+
+def _row_sensitivities(text, tail, ids: torch.Tensor):
+    """For one row, layer by layer from the last to the first: ``(index, output, E |g|^2 / hidden [tokens])``.
+
+    The layers' inputs are kept from a forward pass; every layer then runs again with a graph of its own, so that one
+    layer's activations are all the memory it takes (and a layer that is offloaded is loaded when its turn comes)."""
+    calls, hooks = [], []
+
+    def keep(_module, args, kwargs):
+        hidden = args[0] if args else kwargs["hidden_states"]
+        calls.append((hidden.detach(), args[1:], {k: v for k, v in kwargs.items() if k != "hidden_states"}))
+
+    try:
+        for layer in text.layers:
+            hooks.append(layer.register_forward_pre_hook(keep, with_kwargs=True))
+        last = []
+        hooks.append(text.layers[-1].register_forward_hook(lambda _m, _a, out: last.append(_hidden(out).detach())))
+        with torch.no_grad():
+            text(input_ids=ids.view(1, -1).to(text.embed_tokens.weight.device), use_cache=False)
+    finally:
+        for hook in hooks:
+            hook.remove()
+    grad = _label_gradient(tail, last[0])
+    for index in reversed(range(len(calls))):
+        hidden, args, kwargs = calls.pop()
+        hidden = hidden.requires_grad_(True)
+        with torch.enable_grad():
+            out = _hidden(text.layers[index](hidden, *args, **kwargs))
+        grad = grad.to(out.device, out.dtype)
+        yield index, out.detach(), grad.float().square().mean(-1)[0]
+        out.backward(grad)
+        grad = hidden.grad
+
+
+def _hidden(out):
+    return out[0] if isinstance(out, tuple) else out
 
 
 def measure(model, rows: list, held_out: int = 8, log=print) -> np.ndarray:
@@ -117,40 +154,16 @@ def measure(model, rows: list, held_out: int = 8, log=print) -> np.ndarray:
     from auto_round.algorithms.quantization.e2e_qp.teacher import fuse_norms
     from auto_round.eval.kld import decoder
 
-    text = decoder(model)
-    layers, head = text.layers, model.get_output_embeddings()
+    text, head = decoder(model), model.get_output_embeddings()
     for param in model.parameters():
         param.requires_grad_(False)
     restore = fuse_norms(model)
-    outputs, squares, fits, hooks = {}, {}, {}, []
-
-    def keep(index):
-        def hook(_module, _args, out):
-            out = out[0] if isinstance(out, tuple) else out
-            outputs[index] = out.detach()
-            out.register_hook(lambda grad: squares.__setitem__(index, grad.float().square().mean(-1)[0]))
-
-        return hook
-
-    def first(_module, args, kwargs):  # the backward ends at the first layer's input
-        if args:
-            return (args[0].detach().requires_grad_(True), *args[1:]), kwargs
-        return args, {**kwargs, "hidden_states": kwargs["hidden_states"].detach().requires_grad_(True)}
-
-    hooks.append(layers[0].register_forward_pre_hook(first, with_kwargs=True))
-    hooks += [layer.register_forward_hook(keep(i)) for i, layer in enumerate(layers)]
-    totals = {}
-    held = []
+    fits, totals, held = {}, {}, []
     start = time.time()
     try:
         for r, ids in enumerate(rows):
-            with torch.enable_grad():
-                hidden = text(input_ids=ids.view(1, -1).to(text.embed_tokens.weight.device), use_cache=False)
-                hidden = hidden.last_hidden_state[0]
-            hidden.backward(_label_gradient(head, hidden))
             fitting = r < len(rows) - held_out
-            for i in range(len(layers)):
-                out, square = outputs.pop(i), squares.pop(i)
+            for i, out, square in _row_sensitivities(text, lambda h: head(text.norm(h)), ids):
                 if fitting:
                     seen = totals.setdefault(i, [0.0, 0])
                     seen[0] += float(square.sum())
@@ -159,8 +172,7 @@ def measure(model, rows: list, held_out: int = 8, log=print) -> np.ndarray:
                 if i not in fits:
                     fits[i] = _Fit(x.shape[1], x.device)
                 # in units of the block's mean so far; the constant of the fit takes up what that misses
-                level = totals[i][0] / totals[i][1]
-                target = (square / level + 1e-3).log()
+                target = (square / (totals[i][0] / totals[i][1]) + 1e-3).log().to(x.device)
                 if fitting:
                     fits[i].add(x, target)
                 else:
@@ -168,13 +180,11 @@ def measure(model, rows: list, held_out: int = 8, log=print) -> np.ndarray:
             if r in (0, len(rows) - 1):
                 log(f"[sensitivity] {r + 1} of {len(rows)} rows, {time.time() - start:.0f} s")
     finally:
-        for hook in hooks:
-            hook.remove()
         restore()
-    probes = torch.stack([fits[i].solve().float().cpu() for i in range(len(layers))])
+    probes = torch.stack([fits[i].solve().float().cpu() for i in range(len(text.layers))])
     if held:
         scores = []
-        for i in range(len(layers)):
+        for i in range(len(text.layers)):
             x = torch.cat([h[1] for h in held if h[0] == i])
             t = torch.cat([h[2] for h in held if h[0] == i])
             scores.append(1 - float((x @ probes[i] - t).square().mean() / t.var()))
