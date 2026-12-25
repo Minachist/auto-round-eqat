@@ -197,6 +197,12 @@ class BlockAPConfig(SignRoundConfig):
             along the rows (``token_pack.py``). The tokens of a row are alike, so 0.25 trains almost as well per step as
             1.0, and the matrix products that only the other tokens need are left out: the MLP and the mixer's
             queries, gates and output projection run on the drawn tokens. Dense blocks, ``loss_type="mse"``.
+        sync_every: Under torchrun, a dense block's optimizer steps between two exchanges. 1: the ranks sum their gradients
+            in every step. N > 1: every rank takes the steps on its own rows alone, and every N steps, and at the end, the
+            ranks average the trained tensors. An AdamW step has about the size of the learning rate however noisy its
+            gradient is, so the mean of the ranks' steps does what a step on the summed gradient does, for 1/N of the
+            traffic, which otherwise takes longer than the products once ``token_share`` has cut those. Blocks with
+            expert parallel exchange every step.
         solve_writers: After the training, solve the integers and scales of the linears that write to the block's output
             (the attention's output projection, then the MLP's down projection) by coordinate descent on the
             calibration rows' squared error, which is a quadratic form of their weights (``writers.py``). One forward
@@ -239,6 +245,7 @@ class BlockAPConfig(SignRoundConfig):
         fused_norm: bool = True,
         skip_padding: bool = True,
         token_share: float = 1.0,
+        sync_every: int = 1,
         solve_writers: bool = False,
         token_probes: str | None = None,
         expert_parallel: str = "auto",
@@ -252,6 +259,8 @@ class BlockAPConfig(SignRoundConfig):
             raise ValueError("`micro_tokens` must be >= 1")
         if not 0.0 < float(token_share) <= 1.0:
             raise ValueError("`token_share` must be in (0, 1]")
+        if int(sync_every) < 1:
+            raise ValueError("`sync_every` must be at least 1")
         if token_probes and not float(token_share) < 1.0:
             raise ValueError("`token_probes` weighs the tokens that `token_share` < 1 draws")
         if loss_type != "mse" and (float(token_share) < 1.0 or solve_writers):
@@ -336,6 +345,7 @@ class BlockAPConfig(SignRoundConfig):
         self.fused_norm = bool(fused_norm)
         self.skip_padding = bool(skip_padding)
         self.token_share = float(token_share)
+        self.sync_every = int(sync_every)
         self.solve_writers = bool(solve_writers)
         self.token_probes = token_probes
         self.expert_parallel = expert_parallel
@@ -517,6 +527,14 @@ class BlockAPConfig(SignRoundConfig):
             type=float,
             help="Share of the tokens a training step computes the loss on, drawn anew every step; the products that only "
             "the other tokens need are left out (e.g. 0.25; dense blocks).",
+        )
+        add(
+            "--bap_sync_every",
+            field="sync_every",
+            default=1,
+            type=int,
+            help="Under torchrun, let every rank take this many optimizer steps on its own rows before the ranks average "
+            "the trained tensors, instead of summing the gradients in every step (dense blocks).",
         )
         add(
             "--bap_solve_writers",

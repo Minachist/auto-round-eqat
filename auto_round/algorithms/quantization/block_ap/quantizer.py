@@ -325,6 +325,17 @@ class _DoneEvent:
         pass
 
 
+@torch.no_grad()
+def _average_over_ranks(tensors) -> None:
+    """The mean of every tensor over the torchrun ranks, in place."""
+    import torch.distributed as dist
+
+    works = [dist.all_reduce(t, op=dist.ReduceOp.SUM, async_op=True) for t in tensors]
+    for work in works:
+        work.wait()
+    torch._foreach_div_(tensors, dist.get_world_size())
+
+
 def _comm_dtype(cfg):
     name = str(getattr(cfg, "ddp_comm_dtype", None) or os.environ.get("AR_BAP_COMM_DTYPE", "fp32")).lower()
     return {"fp32": torch.float32, "float32": torch.float32, "bf16": torch.bfloat16, "bfloat16": torch.bfloat16}[name]
@@ -1335,7 +1346,8 @@ class BlockAPQuantizer(SignRoundQuantizer):
             prefetcher = None
             if cached and flat and _on_host(active_inputs) and _on_host(fp_outputs) and str(device).startswith("cuda"):
                 prefetcher = _HostBatchPrefetcher(active_inputs, fp_outputs, flat, device, loss_device, dim=int(joined))
-            reducer = _GradReducer(dense_wrappers, fp_masters, _comm_dtype(cfg)) if ddp else None
+            apart = ddp and not ep_on and cfg.sync_every > 1  # the ranks step on their own between two averages
+            reducer = _GradReducer(dense_wrappers, fp_masters, _comm_dtype(cfg)) if ddp and not apart else None
             ep_ids = {id(p) for w in (stacks or ep_wrappers) for p in w.parameters()}
             dense_trainable = [p for p in trainable if id(p) not in ep_ids]
             ep_trainable = [p for p in trainable if id(p) in ep_ids]
@@ -1389,7 +1401,7 @@ class BlockAPQuantizer(SignRoundQuantizer):
                         losses = [block_loss(pred, ref, indices)]
                     if t < 2:
                         _memlog(f"step {t} micro {c} forward")
-                    weight = len(indices) / len(losses) / global_batch
+                    weight = len(indices) / len(losses) / (sum(map(len, chunks)) if apart else global_batch)
                     (torch.stack(losses).sum() * weight if joined else losses[0] * weight).backward()
                     if t < 2:
                         _memlog(f"step {t} micro {c} backward")
@@ -1450,7 +1462,14 @@ class BlockAPQuantizer(SignRoundQuantizer):
                         decay = min(cfg.ema_decay, (1 + step) / (10 + step))
                         for e, p in zip(ema, trainable):
                             e.lerp_(p.detach(), 1 - decay)
-                if not in_one_pass:
+                evaluates = evaluating and (step % eval_every == 0 or step == total_steps)
+                averages = apart and (step % cfg.sync_every == 0 or step == total_steps or evaluates)
+                if averages:
+                    _average_over_ranks([p.data for p in trainable])
+                    with torch.no_grad():
+                        for param, master in fp_pairs:
+                            param.copy_(master)
+                if not in_one_pass or averages:
                     refresh()
                 if cached:
                     for wrapper in units:
@@ -1478,7 +1497,7 @@ class BlockAPQuantizer(SignRoundQuantizer):
                     pending_losses = None
                     epoch_losses.append(sum(running) / len(running))
                     running = []
-                if evaluating and (step % eval_every == 0 or step == total_steps):
+                if evaluates:
                     drain(pending_losses)
                     pending_losses = None
                     value = evaluate(tuning)
@@ -1490,26 +1509,29 @@ class BlockAPQuantizer(SignRoundQuantizer):
             pending_losses = None
             if prefetcher is not None:
                 prefetcher.close()
+            optimizer.zero_grad(set_to_none=True)
+            optimizer.state.clear()  # the moments' memory
+            solved = ""
+            if cfg.solve_writers:
+                solved = self._solve_writers(
+                    block,
+                    wrappers,
+                    active_inputs,
+                    fp_outputs,
+                    input_others,
+                    train_idx,
+                    pack,
+                    importance,
+                    ddp,
+                    device,
+                    loss_device,
+                )
+                if evaluating:
+                    solved += f", held-out loss after it {evaluate(tuning):.3e}"
         if running:
             epoch_losses.append(sum(running) / len(running))
 
-        optimizer.zero_grad(set_to_none=True)
         del optimizer
-        solved = ""
-        if cfg.solve_writers:
-            solved = self._solve_writers(
-                block,
-                wrappers,
-                active_inputs,
-                fp_outputs,
-                input_others,
-                train_idx,
-                pack,
-                importance,
-                ddp,
-                device,
-                loss_device,
-            )
         if os.environ.get("AR_BAP_MEMLOG"):
             f32 = [
                 n for n, t in list(block.named_parameters()) + list(block.named_buffers()) if t.dtype == torch.float32
