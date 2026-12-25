@@ -239,8 +239,22 @@ def test_share_rows_fills_the_ranks_evenly():
         share_rows(rows[:8], lengths, 3, 0)
 
 
+def _to_fp32(student, scorer):
+    from auto_round.algorithms.quantization.e2e_qp.moe_experts import ScaleExperts
+
+    for part in (*student.layers, student.readout, student.norm):
+        for m in part.float().modules():
+            if isinstance(m, ScaleExperts):
+                m.dtype = torch.float32
+    student.embed, student.head, scorer.w_t = (t.float() for t in (student.embed, student.head, scorer.w_t))
+
+
 def test_joined_rows_give_the_values_and_gradients_of_single_rows(checkpoints, tmp_path):
-    """Rows on both sides of index_topk, so that one joined forward selects per row, records and replays it."""
+    """Rows on both sides of index_topk, so that one joined forward selects per row, records and replays it.
+
+    Joined and single rows are compared in fp32: how a bf16 product rounds depends on its number of rows (on a 3090,
+    cuBLAS takes another path for 17 to 31 rows of 256), which is enough to change a close choice of index_topk, and
+    with it the KL of such short rows by a fifth."""
     from auto_round.algorithms.quantization.e2e_qp import mistral_large5 as Q
 
     d, cfg = checkpoints, tiny_config()
@@ -268,8 +282,12 @@ def test_joined_rows_give_the_values_and_gradients_of_single_rows(checkpoints, t
         want = single if len(packs) == 4 else joined
         got = run(packs)
         assert got[0] == want[0] and all(torch.equal(a, b) for a, b in zip(got[1:], want[1:]))
-    assert joined[0] == pytest.approx(single[0], rel=0.03)
     assert joined[0] == pytest.approx(scorer.rows_kl(rows, cache, [0, 1, 2, 3], "response", grad=False), rel=1e-3)
+
+    scorer.host_stash = None  # it holds bf16
+    _to_fp32(student, scorer)
+    single, joined = run([[0], [1], [2], [3]]), run([[0, 1, 2, 3]])
+    assert joined[0] == pytest.approx(single[0], rel=1e-3)
     for got, want in zip(joined[1:], single[1:]):
         assert float(want.norm()) > 0
-        assert float((got - want).norm() / want.norm()) < 0.1
+        assert float((got - want).norm() / want.norm()) < 5e-3
