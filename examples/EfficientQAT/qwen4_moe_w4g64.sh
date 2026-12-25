@@ -10,7 +10,8 @@
 #   S1_ROWS      stage 1 rows, .npz (make_token_rows.py --npz) [calib-s1.npz]
 #   S2_ROWS      stage 2 rows with held-out rows marked (make_token_rows.py --npz --heldout 192) [calib-s2.npz]
 #   EVAL_ROWS    evaluation rows (.npz) [eval.npz]
-#   NGRAM_TABLE  where the flat copy of the PLE n-gram table goes (about 40 GB; a fast drive) [<output dir>/ngram]
+#   NGRAM_TABLE  where the flat copy of the PLE n-gram table goes (about 40 GB, and 20 GB more while stage 1 runs; a
+#                fast drive) [<output dir>/ngram]
 #   CACHE        the teacher and reference caches [<output dir>/cache]
 #   POOL_DIR     set it to keep the calibration pools in files there instead of host memory
 #   GPUS         [0,1,2]

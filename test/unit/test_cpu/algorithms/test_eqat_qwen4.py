@@ -89,11 +89,40 @@ def test_ngram_lookup_from_shards_and_flat_table(tmp_path):
         assert look(idx).abs().sum() == 0
         assert torch.equal(look(idx.flip(0)), full[idx.flip(0)])
     build(model, str(tmp_path / "table"))
-    flat = NGramLookup(model, str(tmp_path / "table"), threads=3, cache_bytes=1 << 20)
-    assert torch.equal(flat(idx), full[idx]) and torch.equal(flat(idx), full[idx])  # the second from its cache
+    flat = NGramLookup(model, str(tmp_path / "table"), threads=3)
+    assert torch.equal(flat(idx), full[idx])
     look.feed(None)
     with pytest.raises(IndexError):
         look(torch.tensor([15]))
+
+
+def test_ngram_lookup_reads_a_known_sample_from_its_file(tmp_path, monkeypatch):
+    import copy
+
+    from auto_round.modeling.qwen4_moe_ngram import NGramLookup, build
+
+    model, full = _ngram_model(tmp_path)
+    table = tmp_path / "table"
+    build(model, str(table))
+    look = NGramLookup(model, str(table), threads=3, keep_in=str(table))
+    a, b, c = (torch.randint(0, 15, (1, 5, 2)) for _ in range(3))
+    gathered = []
+    gather = look._gather
+    monkeypatch.setattr(look, "_gather", lambda idx: gathered.append(idx.size) or gather(idx))
+    assert torch.equal(look(a), full[a]) and torch.equal(look(torch.cat([b, a])), full[torch.cat([b, a])])
+    assert torch.equal(look(torch.cat([a, b])), full[torch.cat([a, b])])
+    assert gathered == [10, 10]  # a sample once, whatever it is batched with
+    assert os.listdir(table) == ["ngram_table.bf16.bin"]  # the file has no name
+    other = copy.deepcopy(look)
+    assert torch.equal(other(a), full[a]) and other._kept_bytes == a.numel() * 8  # a copy has a file of its own
+
+    def full_disk(*args):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(os, "pwritev", full_disk)
+    for _ in range(2):
+        assert torch.equal(look(c), full[c]) and torch.equal(look(a), full[a])
+    assert gathered == [10, 10] + [10] + [10, 10]  # the copy's; c from the table each time, a still from the file
 
 
 def test_ngram_lookup_installed_on_a_meta_skeleton_once(tmp_path, monkeypatch):
@@ -117,6 +146,7 @@ def test_ngram_lookup_installed_on_a_meta_skeleton_once(tmp_path, monkeypatch):
     assert install_qwen4_ngram_lookup_(root, model_dir) == 1
     look = emb.ngram_embedding
     assert isinstance(look, NGramLookup) and not any(t.is_meta for t in layer.buffers())
+    assert look.keep_in == str(tmp_path / "table")
     assert install_qwen4_ngram_lookup_(root, model_dir) == 0 and emb.ngram_embedding is look  # once
     idx = torch.tensor([3, 14])
     assert torch.equal(look(idx), full[idx])

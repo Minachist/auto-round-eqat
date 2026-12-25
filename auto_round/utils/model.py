@@ -3237,7 +3237,7 @@ def install_qwen4_ngram_lookup_(model, source: str | None = None) -> int:
         from auto_round.export.common.serialization import _resolve_model_source_dir
 
         source = _resolve_model_source_dir(model)
-    n = install(model, source, cache_bytes=1 << 30)
+    n = install(model, source, keep=True)
     logger.info(f"Qwen4-MoE: {n} PLE n-gram embedding(s) looked up from {os.environ['AR_QWEN4_NGRAM_TABLE']}")
     return n
 

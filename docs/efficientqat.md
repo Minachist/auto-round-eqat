@@ -196,7 +196,7 @@ with an out-of-memory error.
 | `AR_BAP_COMM_DTYPE` | `fp32` (default) or `bf16` for Block-AP's gradient all-reduce. |
 | `AR_DDP_DISABLE=1` | Run single-process under `torchrun`. |
 | `AR_DDP_OMP_THREADS` | Intra-op threads per rank (`0` keeps the launcher's value). |
-| `AR_QWEN4_NGRAM_TABLE` | Qwen4-MoE: a directory with a flat copy of the PLE n-gram table. The rows are read from it as needed. Write it with `python -m auto_round.modeling.qwen4_moe_ngram build <model> <dir>`. |
+| `AR_QWEN4_NGRAM_TABLE` | Qwen4-MoE: a directory with a flat copy of the PLE n-gram table. The rows are read from it as needed. Write it with `python -m auto_round.modeling.qwen4_moe_ngram build <model> <dir>`. Stage 1 keeps the rows of its calibration samples in a temporary file there (4 KB per token), so put it on a fast drive with room for that. |
 | `AR_IMMEDIATE_PACK_OUTSIDE=1` | Keep immediate packing when every quantized layer outside the blocks comes before the first block (for example Qwen4-MoE's hyper-connection layers). |
 | `USE_HUB_KERNELS=0` | (transformers) Use the layers of transformers instead of kernels from the Hub. Stage 2 loads its models with `use_kernels=False` in all cases. |
 
