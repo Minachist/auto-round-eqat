@@ -40,8 +40,6 @@ WRITERS = (("o_proj", "out_proj"), ("down_proj",))
 RIDGE = 0.3
 #: Turns that every linear gets, and passes of coordinate descent in each.
 ROUNDS, SWEEPS = 2, 2
-#: Share of the tokens in the sums: the tokens of a row are alike, and a solve sees all rows.
-TOKEN_SHARE = 0.25
 
 
 def find_writers(block, wrappers: list, hidden: int) -> list:

@@ -137,10 +137,10 @@ class TokenPack:
     """The packing of one block. ``masks``: per calibration sample, 1 for the tokens in the loss, ``[1, tokens]``.
     ``share``: of them, how many a training step's loss takes (:meth:`draw`)."""
 
-    def __init__(self, block, masks: list, share: float = 1.0, seed: int = 0):
+    def __init__(self, block, masks: list, share: float = 1.0):
         self.length = [int(m.shape[-1]) for m in masks]
         self.keep = [int(m.reshape(-1).nonzero()[-1]) + 1 if bool(m.any()) else 0 for m in masks]
-        self.masks, self.loss_share, self.seed = masks, float(share), seed
+        self.masks, self.loss_share, self.seed = masks, float(share), 0
         self.counted = [int(torch.count_nonzero(m)) for m in masks]  # the tokens in the loss, per sample
         self.tokens = self.shape = None
         self.linears = []  # the quantized linears outside the MLP that need every real token

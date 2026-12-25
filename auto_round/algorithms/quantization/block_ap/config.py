@@ -195,8 +195,9 @@ class BlockAPConfig(SignRoundConfig):
             so the loss and the gradients stay the same. ``False`` for a block whose tokens can see later ones.
         token_share: Share of the tokens in the loss that a training step uses, drawn anew every time and spread evenly
             along the rows (``token_pack.py``). The tokens of a row are alike, so 0.25 trains almost as well per step as
-            1.0, and the matrix products that only the other tokens need are left out: the MLP and the mixer's
-            queries, gates and output projection run on the drawn tokens. Dense blocks, ``loss_type="mse"``.
+            1.0, and the matrix products that only the other tokens need are left out: the MLP (the experts) and the
+            mixer's queries, gates and output projection run on the drawn tokens. ``loss_type="mse"``; blocks with
+            expert parallel need ``micro_tokens``.
         sync_every: Under torchrun, a dense block's optimizer steps between two exchanges. 1: the ranks sum their gradients
             in every step. N > 1: every rank takes the steps on its own rows alone, and every N steps, and at the end, the
             ranks average the trained tensors. An AdamW step has about the size of the learning rate however noisy its
@@ -204,9 +205,10 @@ class BlockAPConfig(SignRoundConfig):
             traffic, which otherwise takes longer than the products once ``token_share`` has cut those. Blocks with
             expert parallel exchange every step.
         solve_writers: After the training, solve the integers and scales of the linears that write to the block's output
-            (the attention's output projection, then the MLP's down projection) by coordinate descent on the
-            calibration rows' squared error, which is a quadratic form of their weights (``writers.py``). One forward
-            pass on a quarter of the tokens; about as much as a several times longer training gains.
+            (the attention's output projection and the MLP's down projection) by coordinate descent on the calibration
+            rows' squared error, which is a quadratic form of their weights (``writers.py``). The value is the share of
+            the tokens that the form is summed over in one more forward pass (0: no solve). 0.25 was enough for an MLP
+            width of 3584; at 9216 all tokens lower a block's own error by another 3 to 6%.
         token_probes: File of ``sensitivity.py``, fitted on a few rows of the same BF16 model: what the error of a token
             counts for the final KL, predicted from the reference output. The loss (and ``solve_writers``) weighs the
             tokens by its square root and draws them in proportion. Needs ``token_share`` < 1.
@@ -246,7 +248,7 @@ class BlockAPConfig(SignRoundConfig):
         skip_padding: bool = True,
         token_share: float = 1.0,
         sync_every: int = 1,
-        solve_writers: bool = False,
+        solve_writers: float = 0.0,
         token_probes: str | None = None,
         expert_parallel: str = "auto",
         train_router: bool = False,
@@ -261,6 +263,8 @@ class BlockAPConfig(SignRoundConfig):
             raise ValueError("`token_share` must be in (0, 1]")
         if int(sync_every) < 1:
             raise ValueError("`sync_every` must be at least 1")
+        if not 0.0 <= float(solve_writers) <= 1.0:
+            raise ValueError("`solve_writers` is a share of the tokens, in [0, 1]")
         if token_probes and not float(token_share) < 1.0:
             raise ValueError("`token_probes` weighs the tokens that `token_share` < 1 draws")
         if loss_type != "mse" and (float(token_share) < 1.0 or solve_writers):
@@ -346,7 +350,7 @@ class BlockAPConfig(SignRoundConfig):
         self.skip_padding = bool(skip_padding)
         self.token_share = float(token_share)
         self.sync_every = int(sync_every)
-        self.solve_writers = bool(solve_writers)
+        self.solve_writers = float(solve_writers)
         self.token_probes = token_probes
         self.expert_parallel = expert_parallel
         self.train_router = bool(train_router)
@@ -526,7 +530,7 @@ class BlockAPConfig(SignRoundConfig):
             default=1.0,
             type=float,
             help="Share of the tokens a training step computes the loss on, drawn anew every step; the products that only "
-            "the other tokens need are left out (e.g. 0.25; dense blocks).",
+            "the other tokens need are left out (e.g. 0.25). MoE blocks with expert parallel: with --bap_micro_tokens.",
         )
         add(
             "--bap_sync_every",
@@ -539,10 +543,10 @@ class BlockAPConfig(SignRoundConfig):
         add(
             "--bap_solve_writers",
             field="solve_writers",
-            default=False,
-            action="boolean_optional",
-            help="After a block's training, solve the integers and scales of its attention output and down projections "
-            "exactly on the calibration rows (coordinate descent).",
+            default=0.0,
+            type=float,
+            help="After a block's training, solve the integers and scales of its attention output and down projections on "
+            "the calibration rows by coordinate descent, from this share of the tokens (e.g. 0.25; 0: no solve).",
         )
         add(
             "--bap_token_probes",

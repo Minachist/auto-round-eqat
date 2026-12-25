@@ -565,7 +565,7 @@ class BlockAPQuantizer(SignRoundQuantizer):
                 self.block_forward.token_pack.close()
                 self.block_forward.token_pack = None
 
-    def _pack_tokens(self, block, ep_on: bool, pool=None, seed: int = 0) -> None:
+    def _pack_tokens(self, block, ep_on: bool, pool=None) -> None:
         """Leave the calibration rows' padding out of the block's matrix products (``skip_padding``) for as long as the
         block's pipeline runs. The first block's reference collection comes before the masks are known. ``pool``: the
         block's inputs, once they are about to be trained on (``token_share`` and ``solve_writers`` need the packing)."""
@@ -588,7 +588,7 @@ class BlockAPQuantizer(SignRoundQuantizer):
             return
         if runner.is_diffusion or runner.enable_torch_compile:
             return
-        pack = TokenPack(block, masks, cfg.token_share, seed)
+        pack = TokenPack(block, masks, cfg.token_share)
         if pack.share < LEAST_PADDING and not (draws and pool is not None):
             pack.close()
             return
@@ -687,7 +687,7 @@ class BlockAPQuantizer(SignRoundQuantizer):
                 else:
                     x, ref = _gather_pair(inputs, outputs, indices, device, loss_device)
                 counts = None if importance is None else importance(ref)
-                weight = pack.draw(indices, device, writers.TOKEN_SHARE, counts)
+                weight = pack.draw(indices, device, self._block_ap_config.solve_writers, counts)
                 tokens = pack.drawn
                 with torch.no_grad():
                     pred = self.block_forward.forward_batch(block, x, inputs, input_others, indices, device)
