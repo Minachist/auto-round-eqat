@@ -146,8 +146,6 @@ class TokenPack:
         self.linears = []  # the quantized linears outside the MLP that need every real token
         self.local = []  # and those that run on the loss tokens alone
         self.drawn = None  # the loss tokens of the next forward
-        self.level = None  # the mean importance of the tokens of the first draw
-        self.over_ranks = None  # torchrun: sums a tensor over the ranks in place (each draws for itself)
         self._generator = None
         self.mlps = [
             m for m in block.children() if type(m).__name__.endswith("MLP") and "forward" not in m.__dict__
@@ -172,7 +170,7 @@ class TokenPack:
 
     def start(self, seed: int) -> None:
         """The draws of a block's training start here."""
-        self.seed, self._generator, self.level = seed, None, None
+        self.seed, self._generator = seed, None
 
     def detach(self) -> None:
         self.linears, self.local, self.drawn = [], [], None
@@ -201,8 +199,9 @@ class TokenPack:
         spread evenly along the rows. Returns the weight of every token of the batch, flattened (0: not drawn), so that
         the weighted sum of the errors estimates the sum over all tokens in the loss.
 
-        ``importance`` [tokens of the batch]: what a token's error counts, in any unit (the first draw sets it). The
-        tokens are then drawn in proportion to it; the ones that count the most are always taken."""
+        ``importance`` [tokens of the batch]: what a token's error counts, compared with the other tokens of its row, in
+        any unit. The tokens are then drawn in proportion to it; the ones that count the most are always taken. A row
+        keeps its part in the sum."""
         share = self.loss_share if share is None else share
         if self._generator is None:
             self._generator = torch.Generator(device).manual_seed(self.seed)
@@ -211,12 +210,12 @@ class TokenPack:
         counts = None
         if importance is not None:
             counts = importance.to(device).index_select(0, valid)
-            if self.level is None:  # one constant for the block's whole training, the same on every rank
-                seen = torch.stack([counts.sum().double(), counts.new_tensor(float(counts.numel())).double()])
-                if self.over_ranks is not None:
-                    self.over_ranks(seen)
-                self.level = float(seen[0] / seen[1].clamp_min(1))
-            counts = counts / self.level
+            lengths = torch.tensor([self.masks[i].numel() for i in samples])
+            row = torch.arange(len(samples)).repeat_interleave(lengths).to(device, non_blocking=True)
+            row = row.index_select(0, valid)
+            total = counts.new_zeros(len(samples)).index_add_(0, row, counts)
+            tokens = counts.new_zeros(len(samples)).index_add_(0, row, torch.ones_like(counts))
+            counts = counts * (tokens / total.clamp_min(1e-30)).index_select(0, row)
         if share >= 1:
             self.drawn = valid
             weight = mask.float() if counts is None else torch.zeros(mask.shape, device=device).index_copy_(0, valid, counts)

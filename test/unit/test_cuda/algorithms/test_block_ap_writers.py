@@ -164,10 +164,11 @@ def test_weighted_draws_estimate_the_weighted_sum():
     counts = torch.rand(3 * T, device=DEV, generator=g).pow(6) * 50  # a few tokens hold most of it
     valid = torch.cat(masks).view(-1).to(DEV) != 0
     drawn = torch.stack([pack.draw([0, 1, 2], DEV, importance=counts) for _ in range(3000)])
-    want = counts * valid / counts[valid].mean()
+    rows = (counts * valid).view(3, T)  # each row's weights have mean 1: a row counts by its number of tokens
+    want = (rows / rows.sum(1, keepdim=True) * torch.tensor(lengths, device=DEV).view(3, 1)).view(-1)
     assert ((drawn > 0).sum(1) - 0.25 * sum(lengths)).abs().max() <= 2
     assert (drawn.mean(0) - want).abs().max() < 0.12 * want.max() and not drawn[:, ~valid].any()
-    assert drawn.sum(1).mean().item() == pytest.approx(sum(lengths), rel=2e-2)
+    assert drawn.view(-1, 3, T).sum(2).mean(0).tolist() == pytest.approx(lengths, rel=3e-2)
 
 
 @pytest.mark.parametrize("bits,sym", [(3, True), (2, False), (4, True)])

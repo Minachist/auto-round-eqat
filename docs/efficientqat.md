@@ -193,24 +193,46 @@ block little.
 * `--bap_train_fp none` leaves the norms as they are. Nothing in front of a block's first linears trains then, and the
   gradient of their inputs is not computed.
 * `--bap_token_probes FILE` weighs the tokens by what their error counts for the final KL, and draws them in proportion.
-  This is very uneven: on Qwen3.5-0.8B a fifth of the tokens hold 70 to 80% of it. Measuring it takes a backward pass
-  through the model for every row, but a linear function of a block's output predicts it. This command measures 64 rows
-  and fits one such function per block:
+  This is very uneven: on Qwen3.5-0.8B a fifth of the tokens hold 70 to 80% of it. Every row keeps its part in the loss,
+  so the weights move the error within a row only. Measuring what a token counts takes a backward pass through the model
+  for every row, but a linear function of a block's output predicts it. This command measures 64 rows and fits one such
+  function per block:
 
   ```bash
   python -m auto_round.algorithms.quantization.block_ap.sensitivity Qwen/Qwen3.5-4B \
       --dataset calib-s1.npy --nsamples 64 --output probes.npz
   ```
 
-  It leaves the first half of the blocks out (`--first_block`), whose tokens then all count the same. The blocks behind
-  them still even out a part of their errors. On Qwen3.5-4B weights in the first 8 blocks raised the KL. The model has
-  to fit on the devices of `--device_map`, together with the activations of one layer.
+  The model has to fit on the devices of `--device_map`, together with the activations of one layer.
 
 * `--bap_sync_every N` is for `torchrun`. Once the products are fewer, the exchange of the weight gradients in every step
   takes most of the time. With this option every rank takes `N` optimizer steps on its own rows, and then the ranks
   average their weights. Dense blocks only; blocks with expert parallelism exchange every step.
 
-<!-- MEASURED -->
+The options together, for a dense model on three GPUs (with the arguments of [Stage 1](#stage-1-block-ap)):
+
+```bash
+    --bap_token_share 0.25 --bap_solve_writers 0.25 --bap_train_fp none \
+    --bap_token_probes probes.npz --bap_sync_every 8
+```
+
+Measured on Qwen3.5 in W3 symmetric with group size 128, after stage 1, one run each. The KL is the one of
+`auto_round eval` on 64 / 192 chats that are not in the calibration data. Both rows of a model use 3 passes,
+`--bap_scale_init search` and the same learning-rate constant (0.12 for 0.8B, 0.106 for 4B).
+
+| Model | Stage 1 | Rows | Multiply-adds | KL | Time |
+| --- | --- | --- | --- | --- | --- |
+| 0.8B, one RTX 3090 | all tokens | 2048 | 1 | 0.0553 / 0.0568 | 910 s |
+| | the options, without `--bap_sync_every` | 1024 | 0.27 | 0.0538 / 0.0547 | 519 s |
+| 4B, three RTX 3090 | all tokens | 2048 | 1 | 0.0503 / 0.0462 | 1557 s |
+| | the options | 2048 | 0.50 | 0.0474 / 0.0443 | 1151 s |
+| | the options, without `--bap_token_probes` | 2048 | 0.50 | 0.0503 / 0.0468 | 1072 s |
+
+* The probes are measured once per model, which is not counted above: 125 s for the 4B on one GPU.
+* On the 0.8B a step takes almost as long with a quarter of the tokens as with all of them: with matrices that small, the
+  attention, the fake quantization and AdamW take most of it. The time is saved by the smaller number of rows, which
+  cost no quality there. On the 4B, 1024 rows with the same number of updates gave a 4 to 7% higher KL (measured with
+  the first 8 blocks quantized).
 
 ## Speed of stage 2 on Qwen4-MoE and Mistral 5
 

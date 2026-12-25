@@ -65,14 +65,13 @@ def _model():
     return model
 
 
-@pytest.mark.parametrize("first", [0, 2])
-def test_layer_by_layer_equals_one_backward(first):
+def test_layer_by_layer_equals_one_backward():
     model = _model()
     text, tail = model.model, lambda h: model.lm_head(model.model.norm(h))
     ids = torch.randint(0, V, (30,))
     torch.manual_seed(1)
-    got = {i: (out, square) for i, out, square in S._row_sensitivities(text, tail, ids, first)}
-    assert sorted(got) == list(range(first, L))
+    got = {i: (out, square) for i, out, square in S._row_sensitivities(text, tail, ids)}
+    assert sorted(got) == list(range(L))
     # the whole graph at once, with the same labels
     outs = []
     x = text.embed_tokens(ids.view(1, -1)).requires_grad_(True)
@@ -87,18 +86,17 @@ def test_layer_by_layer_equals_one_backward(first):
         assert torch.allclose(square, outs[i].grad.square().mean(-1)[0], rtol=1e-4, atol=1e-12)
 
 
-def test_the_probes_predict_and_the_first_blocks_weigh_all_tokens_the_same(tmp_path):
+def test_the_probes_predict_the_sensitivity(tmp_path):
     model = _model()
     rows = [torch.randint(0, V, (int(n),)) for n in torch.randint(20, 60, (48,))]
     lines = []
     torch.manual_seed(2)
-    probes = S.measure(model, rows, held_out=8, first=2, log=lines.append)
-    assert probes.shape == (L, H + 1) and not probes[:2].any() and probes[2:].any(axis=1).all()
+    probes = S.measure(model, rows, held_out=8, log=lines.append)
+    assert probes.shape == (L, H + 1) and probes.any(axis=1).all()
     explained = [float(v) for v in lines[-1].split(":")[-1].split()]
-    assert len(explained) == 2 and "blocks 2 on" in lines[-1]
+    assert len(explained) == L
     np.savez(tmp_path / "probes.npz", probes=probes)
     loaded = S.TokenProbes(str(tmp_path / "probes.npz"))
-    assert [loaded.weighs(i) for i in range(L)] == [False, False, True, True]
     assert loaded.layer("model.language_model.layers.3") == 3
     with pytest.raises(ValueError, match="no token probe"):
         loaded.layer("model.layers.4")

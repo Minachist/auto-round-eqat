@@ -154,18 +154,12 @@ def test_expert_parallel_matches_loop(cached):
 
 def _average_worker(rank, init_file, out_file):
     from auto_round.algorithms.quantization.block_ap.quantizer import _average_over_ranks
-    from auto_round.algorithms.quantization.block_ap.token_pack import TokenPack
 
     dist.init_process_group("gloo", init_method=f"file://{init_file}", rank=rank, world_size=WORLD)
     try:
         weights = [torch.full((4, 3), float(rank)), torch.arange(5.0) * (rank + 1)]
         _average_over_ranks(weights)
-        # the unit of the tokens' importance is one number for all ranks, though each draws from its own rows
-        pack = TokenPack(nn.Module(), [torch.ones(1, 50, dtype=torch.long)], 0.5)
-        pack.start(rank)
-        pack.over_ranks = dist.all_reduce
-        pack.draw([0], "cpu", importance=torch.full((50,), 10.0**rank))
-        torch.save((weights, pack.level), f"{out_file}.{rank}")
+        torch.save(weights, f"{out_file}.{rank}")
     finally:
         dist.destroy_process_group()
 
@@ -173,6 +167,5 @@ def _average_worker(rank, init_file, out_file):
 def test_ranks_average_their_weights(tmp_path):
     mp.spawn(_average_worker, args=(str(tmp_path / "init"), str(tmp_path / "out")), nprocs=WORLD, join=True)
     for rank in range(WORLD):
-        (first, second), level = torch.load(tmp_path / f"out.{rank}")
+        first, second = torch.load(tmp_path / f"out.{rank}")
         assert torch.equal(first, torch.full((4, 3), 1.0)) and torch.allclose(second, torch.arange(5.0) * 2)
-        assert level == pytest.approx((1 + 10 + 100) / 3, rel=1e-6)
