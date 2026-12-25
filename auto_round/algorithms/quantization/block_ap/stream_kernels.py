@@ -251,6 +251,15 @@ def batch_mse(pred: torch.Tensor, ref: torch.Tensor, mask: torch.Tensor | None, 
     return _RowMSE.apply(pred, ref.detach(), [tokens], [tokens if mask is None else max(1, count)], mask)[0]
 
 
+def weighted_mse(pred: torch.Tensor, ref: torch.Tensor, weight: torch.Tensor, count: int) -> torch.Tensor:
+    """``sum_t weight_t |pred_t - ref_t|^2 / (count x hidden)`` over the tokens of a batch, ``weight`` [tokens]."""
+    fused = batch_mse(pred, ref, weight, count)
+    if fused is not None:
+        return fused
+    error = (pred.float() - ref.float()).square().sum(-1).view(-1)
+    return (error * weight.to(error.device)).sum() / (max(1, count) * pred.shape[-1])
+
+
 def _residual_forward(self, hyper_input):
     """``Qwen4*TextGatedResidual.forward`` with the mixture in one kernel."""
     if hyper_input.shape[-1] != self.hc_count * self.hidden_size:

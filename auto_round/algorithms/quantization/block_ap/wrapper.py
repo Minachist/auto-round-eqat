@@ -198,8 +198,18 @@ class WrapperLinearBlockAP(torch.nn.Module):
         w.data = torch.empty(0, dtype=w.dtype, device=w.device)
 
     @torch.no_grad()
+    def grid_state(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """``(integers minus the zero point [out, in], signed scale [out, groups])`` of the forward, fp32."""
+        scale, zero_point = self._train_scale_zero()
+        q = self._quantize(self.master_weight(), scale, zero_point)[1].view(self.out_features, -1, self.group_size)
+        if zero_point is not None:
+            q = q - zero_point.unsqueeze(-1)
+        return q.reshape(self.out_features, self.in_features).contiguous(), scale.contiguous().clone()
+
+    @torch.no_grad()
     def set_quantized(self, q: torch.Tensor, scale: torch.Tensor) -> None:
-        """Hold exactly these integers and signed scales (symmetric), as if training had ended there."""
+        """Hold exactly these integers (minus the zero point, which stays) and signed scales, as if training had ended
+        there."""
         if q.shape != (self.out_features, self.in_features) or scale.shape != self.s0.shape:
             raise ValueError(
                 f"stored weight {tuple(q.shape)} with scales {tuple(scale.shape)}; this layer is "

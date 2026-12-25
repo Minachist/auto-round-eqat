@@ -193,6 +193,14 @@ class BlockAPConfig(SignRoundConfig):
         skip_padding: Leave the tokens after a row's last one in the loss (right padding) out of the matrix products of
             the MLP and of the quantized linears (``token_pack.py``). A causal decoder's other tokens do not see them,
             so the loss and the gradients stay the same. ``False`` for a block whose tokens can see later ones.
+        token_share: Share of the tokens in the loss that a training step uses, drawn anew every time and spread evenly
+            along the rows (``token_pack.py``). The tokens of a row are alike, so 0.25 trains almost as well per step as
+            1.0, and the matrix products that only the other tokens need are left out: the MLP and the mixer's
+            queries, gates and output projection run on the drawn tokens. Dense blocks, ``loss_type="mse"``.
+        solve_writers: After the training, solve the integers and scales of the linears that write to the block's output
+            (the attention's output projection, then the MLP's down projection) by coordinate descent on the
+            calibration rows' squared error, which is a quadratic form of their weights (``writers.py``). Two forward
+            passes on a quarter of the tokens; about as much as a several times longer training gains.
         **kwargs: Forwarded to :class:`SignRoundConfig` (``nblocks``,
             ``enable_quanted_input``, ``nsamples``, ...). ``iters`` is derived from
             ``epochs`` and only used for logging and scheduling heuristics.
@@ -227,6 +235,8 @@ class BlockAPConfig(SignRoundConfig):
         fused_qdq: bool = True,
         fused_norm: bool = True,
         skip_padding: bool = True,
+        token_share: float = 1.0,
+        solve_writers: bool = False,
         expert_parallel: str = "auto",
         train_router: bool = False,
         adam_state_dtype: str = "fp32",
@@ -236,6 +246,12 @@ class BlockAPConfig(SignRoundConfig):
     ) -> None:
         if micro_tokens is not None and int(micro_tokens) <= 0:
             raise ValueError("`micro_tokens` must be >= 1")
+        if not 0.0 < float(token_share) <= 1.0:
+            raise ValueError("`token_share` must be in (0, 1]")
+        if loss_type != "mse" and (float(token_share) < 1.0 or solve_writers):
+            raise ValueError("`token_share` and `solve_writers` need loss_type='mse'")
+        if select == "best" and solve_writers:
+            raise ValueError("`solve_writers` starts from the last step: it does not go with select='best'")
         if adam_state_dtype not in ("fp32", "bf16"):
             raise ValueError(f"`adam_state_dtype` must be 'fp32' or 'bf16', got {adam_state_dtype!r}")
         if expert_parallel not in ("auto", "off"):
@@ -313,6 +329,8 @@ class BlockAPConfig(SignRoundConfig):
         self.fused_qdq = bool(fused_qdq)
         self.fused_norm = bool(fused_norm)
         self.skip_padding = bool(skip_padding)
+        self.token_share = float(token_share)
+        self.solve_writers = bool(solve_writers)
         self.expert_parallel = expert_parallel
         self.train_router = bool(train_router)
         self.adam_state_dtype = adam_state_dtype
@@ -484,6 +502,22 @@ class BlockAPConfig(SignRoundConfig):
             default=True,
             action="boolean_optional",
             help="Leave right padding out of the matrix products of dense blocks (the results stay the same).",
+        )
+        add(
+            "--bap_token_share",
+            field="token_share",
+            default=1.0,
+            type=float,
+            help="Share of the tokens a training step computes the loss on, drawn anew every step; the products that only "
+            "the other tokens need are left out (e.g. 0.25; dense blocks).",
+        )
+        add(
+            "--bap_solve_writers",
+            field="solve_writers",
+            default=False,
+            action="boolean_optional",
+            help="After a block's training, solve the integers and scales of its attention output and down projections "
+            "exactly on the calibration rows (coordinate descent).",
         )
         add(
             "--bap_expert_parallel",

@@ -28,7 +28,8 @@ import torch
 from auto_round.algorithms.quantization.block_ap import expert_parallel as _ep
 from auto_round.algorithms.quantization.block_ap.config import BlockAPConfig
 from auto_round.algorithms.quantization.block_ap.expert_stack import stack_wrappers
-from auto_round.algorithms.quantization.block_ap.stream_kernels import batch_mse, row_mse
+from auto_round.algorithms.quantization.block_ap.stream_kernels import batch_mse, row_mse, weighted_mse
+from auto_round.algorithms.quantization.block_ap.token_pack import context_linears
 from auto_round.algorithms.quantization.block_ap.wrapper import WrapperLinearBlockAP
 from auto_round.algorithms.quantization.sign_round.quantizer import SignRoundQuantizer, resolve_loss_device
 from auto_round.algorithms.registry import register_quantizer
@@ -553,19 +554,24 @@ class BlockAPQuantizer(SignRoundQuantizer):
                 self.block_forward.token_pack.close()
                 self.block_forward.token_pack = None
 
-    def _pack_tokens(self, block, ep_on: bool) -> None:
+    def _pack_tokens(self, block, ep_on: bool, pool=None, seed: int = 0) -> None:
         """Leave the calibration rows' padding out of the block's matrix products (``skip_padding``) for as long as the
-        block's pipeline runs. The first block's reference collection comes before the masks are known."""
+        block's pipeline runs. The first block's reference collection comes before the masks are known. ``pool``: the
+        block's inputs, once they are about to be trained on (``token_share`` and ``solve_writers`` need the packing)."""
         from auto_round.algorithms.quantization.block_ap.token_pack import LEAST_PADDING, TokenPack
 
+        cfg = self._block_ap_config
         masks = getattr(self, "_cached_valid_token_mask", None)
         runner = self.block_forward
-        if not self._block_ap_config.skip_padding or not masks or ep_on or runner.token_pack is not None:
+        draws = cfg.token_share < 1 or cfg.solve_writers  # a training step or the solve runs on some of the tokens
+        if draws and not masks and pool is not None:
+            masks = [torch.ones(1, t.shape[1], dtype=torch.long) for t in pool]
+        if not (cfg.skip_padding or draws) or not masks or ep_on or runner.token_pack is not None:
             return
         if runner.is_diffusion or runner.enable_torch_compile:
             return
-        pack = TokenPack(block, masks)
-        if pack.share < LEAST_PADDING:
+        pack = TokenPack(block, masks, cfg.token_share, seed)
+        if pack.share < LEAST_PADDING and not (draws and pool is not None):
             pack.close()
             return
         runner.token_pack = pack
@@ -639,6 +645,44 @@ class BlockAPQuantizer(SignRoundQuantizer):
                 computed,
                 (max(computed) / mean) if mean else 0.0,
             )
+
+    def _solve_writers(self, block, wrappers, inputs, outputs, input_others, samples, pack, ddp, device, loss_device):
+        """Solve the linears that write to the block's output on this block's training samples (``writers.py``)."""
+        from auto_round.algorithms.quantization.block_ap import writers
+
+        size = max(1, int(self.calibration_context.batch_size))
+        plan = [samples[i : i + size] for i in range(0, len(samples), size)]
+        notes = []
+        for name, wrapper in writers.find_writers(block, wrappers, int(outputs[0].shape[-1])):
+            start = time.time()
+            form = writers.WriterForm(wrapper)
+            prefetcher = None
+            if _on_host(inputs) and _on_host(outputs):
+                prefetcher = _HostBatchPrefetcher(inputs, outputs, plan, device, loss_device)
+            try:
+                for k, indices in enumerate(plan):
+                    if prefetcher is not None:
+                        x, ref = prefetcher.get(k)
+                    else:
+                        x, ref = _gather_pair(inputs, outputs, indices, device, loss_device)
+                    pack.draw(indices, device, writers.TOKEN_SHARE)
+                    tokens = pack.drawn
+                    with torch.no_grad():
+                        pred = self.block_forward.forward_batch(block, x, inputs, input_others, indices, device)
+                    form.add(pred, ref.to(pred.device), tokens)
+            finally:
+                form.close()
+                if prefetcher is not None:
+                    prefetcher.close()
+            if ddp:
+                form.reduce()
+            done = form.solve()
+            wrapper.refresh()
+            notes.append(
+                f"{name.rpartition('.')[2]} {done['before']:.3e} -> {done['after']:.3e} "
+                f"({done['changed']:.1%} of the integers, {time.time() - start:.1f} s)"
+            )
+        return ", solved " + ", ".join(notes) if notes else ""
 
     def _init_source(self):
         """The checkpoint Block-AP starts from (``init_from``), opened once."""
@@ -1025,15 +1069,43 @@ class BlockAPQuantizer(SignRoundQuantizer):
                 for wrapper in units:
                     wrapper.refresh()
 
-        self._pack_tokens(block, ep_on)
-        if cached and self.block_forward.token_pack is not None:
-            self.block_forward.token_pack.attach(block, wrappers)
+        self._pack_tokens(block, ep_on, active_inputs)
+        pack = self.block_forward.token_pack if cached else None
+        if (cfg.token_share < 1 or cfg.solve_writers) and pack is None:
+            raise NotImplementedError(
+                "Block-AP: `token_share` and `solve_writers` need the fused fake quantization on CUDA, and do not cover "
+                "expert parallel blocks yet"
+            )
+        if pack is not None:
+            context = None
+            if cfg.token_share < 1 or cfg.solve_writers:
+                pack.start(zlib.crc32(block_ctx.block_name.encode()) ^ (rank << 16))
+                if not cfg.skip_padding:
+                    pack.keep = list(pack.length)
+
+                def one_sample():
+                    x, _ = _gather_pair(active_inputs, fp_outputs, [0], device, loss_device)
+                    self.block_forward.token_pack = None  # the plain forward
+                    try:
+                        return self.block_forward.forward_batch(block, x, active_inputs, input_others, [0], device)
+                    finally:
+                        self.block_forward.token_pack = pack
+
+                context = context_linears(block, wrappers, one_sample)
+            pack.attach(block, wrappers, context)
             if not getattr(self, "_padding_logged", False):
                 self._padding_logged = True
                 logger.info(
                     "Block-AP: %.1f%% of the calibration tokens are padding, left out of the matrix products",
-                    100 * self.block_forward.token_pack.share,
+                    100 * pack.share,
                 )
+                if cfg.token_share < 1:
+                    logger.info(
+                        "Block-AP: a step's loss takes %.3g of the tokens; %d of the %d linears run on all real tokens",
+                        cfg.token_share,
+                        len(pack.linears),
+                        len(wrappers),
+                    )
 
         # for the end-of-block report: where the grid started
         init_zero = [w.zero_point.detach().round().clone() if w.zero_point is not None else None for w in wrappers]
@@ -1260,13 +1332,17 @@ class BlockAPQuantizer(SignRoundQuantizer):
                     # one forward for the whole micro batch (the runner would split it into batch_size
                     # pieces, and each piece would accumulate into the weight-gradient buffers again)
                     lengths = [int(active_inputs[i].shape[1]) for i in indices] if joined else None
+                    drawn = pack.draw(indices, device) if cfg.token_share < 1 else None
                     pred = self.block_forward.forward_batch(
                         block, x, active_inputs, input_others, indices, tuning.forward_device, row_lengths=lengths
                     )
                     if loss_device is not None:
                         pred = pred.to(loss_device)
                     fused_loss = None
-                    if plain_mse and not joined:
+                    if drawn is not None:
+                        count = sum(counted[i] if counted else pack.length[i] for i in indices)
+                        fused_loss = weighted_mse(pred, ref, drawn, count)
+                    elif plain_mse and not joined:
                         mask = torch.cat([valid_token_mask[i].view(-1) for i in indices]) if valid_token_mask else None
                         fused_loss = batch_mse(pred, ref, mask, sum(counted[i] for i in indices) if counted else 0)
                     if fused_loss is not None:
@@ -1387,6 +1463,11 @@ class BlockAPQuantizer(SignRoundQuantizer):
 
         optimizer.zero_grad(set_to_none=True)
         del optimizer
+        solved = ""
+        if cfg.solve_writers:
+            solved = self._solve_writers(
+                block, wrappers, active_inputs, fp_outputs, input_others, train_idx, pack, ddp, device, loss_device
+            )
         if os.environ.get("AR_BAP_MEMLOG"):
             f32 = [
                 n for n, t in list(block.named_parameters()) + list(block.named_buffers()) if t.dtype == torch.float32
@@ -1443,6 +1524,7 @@ class BlockAPQuantizer(SignRoundQuantizer):
             f"Block-AP loss step 0: {first_loss:.3e} -> epoch means "
             + ", ".join(f"{v:.3e}" for v in epoch_losses)
             + selected
+            + solved
             + f", zero moved {zero_frac:.1%}, scale x{scale_ratio:.3f}"
             + f" ({time.time() - start:.0f} s)"
         )

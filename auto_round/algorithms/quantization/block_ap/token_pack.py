@@ -11,12 +11,18 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Right padding left out of the matrix products of a block.
+"""Tokens left out of the matrix products of a block: right padding, and tokens that a training step does not use.
 
 Rows of one length hold the padding of the shorter conversations. In a causal decoder a token reaches only the ones
 after it, so what comes after a row's last token in the loss changes neither the loss nor a gradient, but it costs as
 much as any other token. The MLP takes the remaining tokens of a batch as one row; the quantized linears of the mixer
 multiply only those and hand on zeros for the others, so that the mixer still sees rows of one length.
+
+The tokens of a row are also alike: the block loss of a quarter of them gives almost the update that all of them give
+(``share``). A training step then draws its loss tokens, and only what reaches them is computed: the MLP and the mixer's
+linears whose output at a token stays at that token (queries, gates, the output projection) run on the drawn tokens; the
+linears that later tokens look back on (keys, values, the inputs of a linear attention's state) run on all real ones.
+:func:`context_linears` tells the two kinds apart by following the gradient of one token's output.
 """
 
 from __future__ import annotations
@@ -41,14 +47,62 @@ def _packed_mlp(self, hidden_states):
     return out.new_zeros(shape[0] * shape[1], out.shape[-1]).index_copy(0, tokens, out).view(*shape[:2], -1)
 
 
-class TokenPack:
-    """The packing of one block. ``masks``: per calibration sample, 1 for the tokens in the loss, ``[1, tokens]``."""
+def draw_evenly(probability: torch.Tensor, generator: torch.Generator | None = None) -> torch.Tensor:
+    """A random subset, as a mask, that takes entry ``i`` with ``probability[i]`` (<= 1) and is spread evenly along the
+    entries: systematic sampling, one entry for each unit of the cumulated probabilities."""
+    start = torch.rand((), dtype=torch.float64, device=probability.device, generator=generator)
+    count = (probability.double().cumsum(0) + start).floor()
+    return torch.diff(count, prepend=count.new_zeros(1)) >= 1
 
-    def __init__(self, block, masks: list):
+
+def context_linears(block, wrappers: list, forward) -> set:
+    """``id`` of the ``wrappers`` whose output at one token reaches the block's output at another one.
+
+    ``forward()`` runs the block on one sample, ``[1, tokens, hidden]``. The gradient of one token's output is followed
+    back to every wrapper's output; it leaves zeros at the tokens that do not matter to it."""
+    seen, hooks = {}, []
+
+    def keep(module, _args, out):
+        if out.requires_grad:
+            out.register_hook(lambda grad: seen.__setitem__(id(module), grad.detach().flatten(0, -2).any(-1)))
+
+    for w in wrappers:
+        hooks.append(w.register_forward_hook(keep))
+    try:
+        with torch.enable_grad():
+            out = forward()
+        at = out.shape[1] // 2
+        out[0, at].float().sum().backward()
+    finally:
+        for hook in hooks:
+            hook.remove()
+        for w in wrappers:
+            w.begin_step()  # the weight gradients of this pass are not the training's
+        for param in block.parameters():
+            param.grad = None
+    context = set()
+    for w in wrappers:
+        reached = seen.get(id(w))
+        if reached is None or reached.numel() != out.shape[1]:
+            context.add(id(w))  # not on the way, or rows of another shape: takes its inputs as they are
+        elif bool(reached[:at].any()) or bool(reached[at + 1 :].any()):
+            context.add(id(w))
+    return context
+
+
+class TokenPack:
+    """The packing of one block. ``masks``: per calibration sample, 1 for the tokens in the loss, ``[1, tokens]``.
+    ``share``: of them, how many a training step's loss takes (:meth:`draw`)."""
+
+    def __init__(self, block, masks: list, share: float = 1.0, seed: int = 0):
         self.length = [int(m.shape[-1]) for m in masks]
         self.keep = [int(m.reshape(-1).nonzero()[-1]) + 1 if bool(m.any()) else 0 for m in masks]
+        self.masks, self.loss_share, self.seed = masks, float(share), seed
         self.tokens = self.shape = None
-        self.linears = []  # the quantized linears outside the MLP
+        self.linears = []  # the quantized linears outside the MLP that need every real token
+        self.local = []  # and those that run on the loss tokens alone
+        self.drawn = None  # the loss tokens of the next forward
+        self._generator = None
         self.mlps = [
             m for m in block.children() if type(m).__name__.endswith("MLP") and "forward" not in m.__dict__
         ]
@@ -62,13 +116,20 @@ class TokenPack:
         """The tokens after a sample's last one in the loss, as a share of all."""
         return 1 - sum(self.keep) / max(1, sum(self.length))
 
-    def attach(self, block, wrappers: list) -> None:
-        """Pack the inputs of ``wrappers`` (the block's quantized linears) too, except the ones inside the MLP."""
+    def attach(self, block, wrappers: list, context: set | None = None) -> None:
+        """Pack the inputs of ``wrappers`` (the block's quantized linears) too, except the ones inside the MLP.
+        ``context``: the ones that need every real token (:func:`context_linears`); ``None``: all."""
         self._inside = {id(x) for m in self.mlps for x in m.modules()}
-        self.linears = [w for w in wrappers if id(w) not in self._inside]
+        outside = [w for w in wrappers if id(w) not in self._inside]
+        self.linears = [w for w in outside if context is None or id(w) in context]
+        self.local = [w for w in outside if not (context is None or id(w) in context)]
+
+    def start(self, seed: int) -> None:
+        """The draws of a block's training start here."""
+        self.seed, self._generator = seed, None
 
     def detach(self) -> None:
-        self.linears = []
+        self.linears, self.local, self.drawn = [], [], None
 
     def close(self) -> None:
         self.detach()
@@ -89,18 +150,40 @@ class TokenPack:
             tokens = tokens.pin_memory()
         return tokens.to(device, non_blocking=True)
 
+    def draw(self, samples, device, share: float | None = None) -> torch.Tensor:
+        """Draw the loss tokens of the next forward, a forward of ``samples``: a ``share`` of their tokens in the loss,
+        spread evenly along the rows. Returns the weight of every token of the batch, flattened: 0, or 1 / share, so
+        that the weighted sum of the errors estimates the sum over all tokens in the loss."""
+        share = self.loss_share if share is None else share
+        if self._generator is None:
+            self._generator = torch.Generator(device).manual_seed(self.seed)
+        mask = torch.cat([self.masks[i].reshape(-1) for i in samples]).to(device, non_blocking=True) != 0
+        valid = mask.nonzero().squeeze(1)
+        if share >= 1:
+            self.drawn = valid
+            return mask.float()
+        taken = draw_evenly(torch.full(valid.shape, share, device=device), self._generator)
+        if not bool(taken.any()):
+            taken[:1] = True  # a batch of a few tokens
+        self.drawn = valid[taken]
+        return torch.zeros(mask.shape, device=device).index_fill_(0, self.drawn, 1 / share)
+
     @contextmanager
     def forward(self, samples, hidden_states):
         """One forward of the block on the rows of ``samples``."""
-        self.tokens = self.index(samples, hidden_states.shape, hidden_states.device)
+        drawn, self.drawn = self.drawn, None
+        real = self.index(samples, hidden_states.shape, hidden_states.device)
         self.shape = hidden_states.shape[:2]
+        self.tokens = real if drawn is None else drawn
         # a linear with inputs of another shape (an expert of a MoE: the rows routed to it) takes them as they are
-        batch = None if self.tokens is None else (self.tokens, tuple(hidden_states.shape[:2]))
+        shape = tuple(hidden_states.shape[:2])
         for w in self.linears:
-            w._tokens = batch
+            w._tokens = None if real is None else (real, shape)
+        for w in self.local:
+            w._tokens = None if self.tokens is None else (self.tokens, shape)
         try:
             yield
         finally:
             self.tokens = None
-            for w in self.linears:
+            for w in self.linears + self.local:
                 w._tokens = None
