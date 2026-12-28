@@ -1223,6 +1223,29 @@ class TestAWQUseV2ScaleSearch:
 
         assert torch.allclose(balance(smooth(inputs)), expected, atol=1e-6, rtol=1e-5)
 
+    def test_awq_ranks_apply_the_scales_of_rank_zero(self, monkeypatch):
+        """Under torchrun every rank searches on its own rows, and all of them must fold the same scales."""
+        from auto_round.algorithms.transforms.awq.mappings import ResolvedMapping
+
+        smooth, balance = torch.nn.Linear(4, 3, bias=False), torch.nn.Linear(3, 2, bias=False)
+        before = balance.weight.detach().clone()
+        rank_zero = torch.tensor([2.0, 4.0, 0.5])
+        monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+        monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
+        monkeypatch.setattr(torch.distributed, "broadcast", lambda t, src: t.copy_(rank_zero))
+        mapping = ResolvedMapping(
+            smooth_name="smooth",
+            smooth_layer=smooth,
+            balance_layers=[balance],
+            balance_names=["balance"],
+            parent=torch.nn.Module(),
+            parent_name="",
+        )
+        own = torch.ones(3)
+        _make_awq_transform(AWQConfig())._apply_scales(mapping, own)
+        torch.testing.assert_close(balance.weight, before * rank_zero)
+        torch.testing.assert_close(own, torch.ones(3))
+
     def test_awq_clip_as_init_does_not_modify_weight(self, monkeypatch):
         """clip_as_init records bounds without hard-clamping the FP block."""
         import torch.nn as nn

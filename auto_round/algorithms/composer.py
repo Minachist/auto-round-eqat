@@ -269,6 +269,9 @@ class AlgorithmComposer:
             # A little tricky
             for quantizer in self.quantizers:
                 quantizer.bind_block_forward_runner(self.block_forward)
+            for pre in self.preprocessors:  # AWQ selects its calibration subset with the runner
+                if hasattr(pre, "bind_block_forward_runner"):
+                    pre.bind_block_forward_runner(self.block_forward)
         self.scheme = getattr(orchestrator, "scheme_context", None)
 
         # Rotation is modelled as ordinary pipeline members (see

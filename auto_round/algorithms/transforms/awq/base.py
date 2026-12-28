@@ -585,6 +585,15 @@ class AWQTransform(BasePreprocessor):
 
                     if self._awq_seqlen is not None:
                         proc_args, proc_kwargs = _truncate_args_kwargs(proc_args, proc_kwargs, self._awq_seqlen)
+
+                        def _own(v):  # a slice keeps the whole tensor's memory alive
+                            if isinstance(v, torch.Tensor):
+                                return v.clone() if v.numel() < v.untyped_storage().nbytes() // v.element_size() else v
+                            if isinstance(v, (tuple, list)):
+                                return type(v)(_own(t) for t in v)
+                            return {k: _own(t) for k, t in v.items()} if isinstance(v, dict) else v
+
+                        proc_args, proc_kwargs = _own(proc_args), _own(proc_kwargs)
                     self._parent_args_cache[parent_module].append((proc_args, proc_kwargs))
 
                 return hook_fn
@@ -842,6 +851,12 @@ class AWQTransform(BasePreprocessor):
         block's overall function is preserved and quantization difficulty is
         shifted off the balance weights.
         """
+        dist = torch.distributed
+        if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
+            # torchrun: each rank searched on its own calibration rows; every rank must hold the same weights
+            shared = scales.detach().to(mapping.balance_layers[0].weight.device, copy=True).contiguous()
+            dist.broadcast(shared, src=0)
+            scales = shared.to(scales.device)
         for bl in mapping.balance_layers:
             self.parallel.tensor_ops.scale_inputs(bl, scales)
 
