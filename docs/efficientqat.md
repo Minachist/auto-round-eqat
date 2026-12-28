@@ -165,22 +165,33 @@ per GPU, which is faster on short rows.
 
 `auto_round allocate` chooses the bit width of every linear of a dense model, at the stored size of a uniform one. It
 needs a short uniform run of stage 1 for every width, because the training reduces the error of some linears much more
-than that of others (on Qwen3.5-4B to 0.2 to 1.1 times the rounding error):
+than that of others (on Qwen3.5-4B to 0.2 to 1.1 times the rounding error). It makes these runs itself:
 
 ```bash
-for b in 3 4 5; do
-    torchrun --nproc_per_node=3 -m auto_round quantize Qwen/Qwen3.5-4B ... --bits $b --nsamples 512 --bap_epochs 2 \
-        --output_dir out/w$b
-done
-torchrun --nproc_per_node=3 -m auto_round allocate out/w3 out/w4 out/w5 --ref_model Qwen/Qwen3.5-4B \
-    --dataset score.npy --nsamples 512 --bits 4 --output layers.json
-torchrun --nproc_per_node=3 -m auto_round quantize Qwen/Qwen3.5-4B ... --bits 4 --layer_config "$(cat layers.json)" \
-    --nsamples 8192 --bap_epochs 2 --output_dir out/s1
+torchrun --nproc_per_node=3 -m auto_round allocate Qwen/Qwen3.5-4B --bits 4 --dataset score.npy \
+    --output layers.json --runs_dir out/short \
+    -- --text_only --group_size 128 --dataset calib-s1.npy --nsamples 8192 --seqlen 2048 \
+    --batch_size 3 --gradient_accumulate_steps 3 --bap_param relative --bap_epochs 2 --bap_val 18 \
+    --low_gpu_mem_usage --pool_int8 --disable_torch_compile --tensor_parallel 1
 ```
 
-`...` stands for the other arguments of [Stage 1](#stage-1-block-ap). Then run stage 2 on `out/s1` as usual.
+After the `--` follow the arguments of `quantize` for the full run. The full run is then `quantize` with the same
+arguments and `--bits 4 --layer_config layers.json`, and stage 2 follows as usual:
 
-* `--bits` names the checkpoint whose size the result keeps. For the size of a uniform W3, give the widths 2 to 4.
+```bash
+torchrun --nproc_per_node=3 -m auto_round quantize Qwen/Qwen3.5-4B --alg_configs block_ap --format llm_compressor \
+    --text_only --group_size 128 --dataset calib-s1.npy --nsamples 8192 --seqlen 2048 \
+    --batch_size 3 --gradient_accumulate_steps 3 --bap_param relative --bap_epochs 2 --bap_val 18 \
+    --low_gpu_mem_usage --pool_int8 --disable_torch_compile --tensor_parallel 1 \
+    --bits 4 --layer_config layers.json --output_dir out/s1
+```
+
+* The runs take the first 512 rows and 2 passes (`--run_nsamples`, `--run_epochs`), whatever the full run takes. They
+  are written to `<runs_dir>/w<bits>`. A later call with the same arguments keeps the finished ones.
+* `--bits` is the uniform width whose size the result keeps. The widths to choose from are this one and its neighbors,
+  or those of `--widths`, such as `--widths 2,3,4,5`.
+* Uniform runs that are there already can be given in place of the model, without `--runs_dir`:
+  `auto_round allocate out/w3 out/w4 out/w5 --ref_model Qwen/Qwen3.5-4B --bits 4 --dataset score.npy --output layers.json`.
 * `--dataset` takes the files of [Calibration data](#calibration-data). Use rows that no training run sees. With prompt
   lengths only the responses count.
 * `--moved` (default 0.1) is about the share of the weights that gets another width. The expected gain of a swap is too
@@ -204,7 +215,7 @@ Mean KL per token of `auto_round eval` after stage 2, on 64 / 192 chats that are
 
 Two runs of the same settings differ by 0.3 to 0.8%. The 4B rows took the widths from full-length uniform runs. From runs
 with 512 rows the expected damage at the size of W4 is about the same (0.92 of the uniform one, against 0.91). At the size
-of W3 it is a little higher (0.90 against 0.89), and 2048 rows are the safer choice there.
+of W3 it is a little higher (0.90 against 0.89), and `--run_nsamples 2048` is the safer choice there.
 
 The mean hides one loss: on names in the reasoning about Japanese questions, the KL of the 4B was 9 to 10% higher than
 with uniform widths.
