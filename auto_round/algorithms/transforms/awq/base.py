@@ -179,6 +179,8 @@ class AWQTransform(BasePreprocessor):
     SignRound) is performed by the pipeline's ``active_quantizer``.
     """
 
+    replays_pools = False  # it reads its calibration rows once, before the block's outputs are collected
+
     @classmethod
     def parallel_capabilities(cls) -> ParallelCapabilities:
         """Declare support for shard-aware AWQ smoothing.

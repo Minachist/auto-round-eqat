@@ -1246,6 +1246,26 @@ class TestAWQUseV2ScaleSearch:
         torch.testing.assert_close(balance.weight, before * rank_zero)
         torch.testing.assert_close(own, torch.ones(3))
 
+    def test_awq_lets_collections_reuse_the_input_pool(self):
+        """AWQ reads the inputs once before the collections; an unknown preprocessor may replay them."""
+        from types import SimpleNamespace
+
+        from auto_round.algorithms.composer import AlgorithmComposer
+        from auto_round.algorithms.transforms.awq.base import AWQTransform
+
+        def ok(*preprocessors):
+            return AlgorithmComposer._collect_in_place_ok(
+                SimpleNamespace(
+                    active_quantizer=SimpleNamespace(collect_in_place=True),
+                    preprocessors=preprocessors,
+                    _rotation_members=[],
+                )
+            )
+
+        assert ok()
+        assert ok(AWQTransform(AWQConfig()))
+        assert not ok(AWQTransform(AWQConfig()), object())
+
     def test_awq_clip_as_init_does_not_modify_weight(self, monkeypatch):
         """clip_as_init records bounds without hard-clamping the FP block."""
         import torch.nn as nn

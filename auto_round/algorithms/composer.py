@@ -857,10 +857,11 @@ class AlgorithmComposer:
 
     def _collect_in_place_ok(self) -> bool:
         """Collections may overwrite their (dead) input pool: opted in by the quantizer
-        (``collect_in_place``), and only without preprocessors or rotations, which replay pools."""
+        (``collect_in_place``), and only without rotations or preprocessors that replay pools
+        (AWQ is done with them before the first collection: ``replays_pools = False``)."""
         return (
             bool(getattr(self.active_quantizer, "collect_in_place", False))
-            and not self.preprocessors
+            and not any(getattr(pre, "replays_pools", True) for pre in self.preprocessors)
             and not self._rotation_members
             and not getattr(self, "_preserve_weights", False)
         )
