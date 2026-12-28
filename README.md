@@ -10,6 +10,8 @@ The fork adds:
 * `auto_round quantize --alg_configs block_ap`: stage 1 (Block-AP).
 * `auto_round refine`: stage 2 (E2E-QP). It trains the scales of the quantized checkpoint with the KL
   divergence to the BF16 model.
+* `auto_round allocate`: the bit width of every linear of a dense model, chosen from short uniform runs of
+  Block-AP, at the size of a uniform width.
 * `auto_round eval --kld_dataset`: the KL divergence of a quantized checkpoint to the BF16 model.
 * Multi-GPU runs with `torchrun` (data parallel), loss masks for padded calibration rows, and calibration pools
   in int8 or in files.

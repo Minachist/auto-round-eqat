@@ -161,6 +161,54 @@ the NLL of both models. Use `--device_map` to put a large dense model on several
 run under `torchrun` and need `--kld_cache`. There, `--kld_micro_tokens N` joins rows into forwards of up to N tokens
 per GPU, which is faster on short rows.
 
+## Bit widths per layer
+
+`auto_round allocate` chooses the bit width of every linear of a dense model, at the stored size of a uniform one. It
+needs a short uniform run of stage 1 for every width, because the training reduces the error of some linears much more
+than that of others (on Qwen3.5-4B to 0.2 to 1.1 times the rounding error):
+
+```bash
+for b in 3 4 5; do
+    torchrun --nproc_per_node=3 -m auto_round quantize Qwen/Qwen3.5-4B ... --bits $b --nsamples 512 --bap_epochs 2 \
+        --output_dir out/w$b
+done
+torchrun --nproc_per_node=3 -m auto_round allocate out/w3 out/w4 out/w5 --ref_model Qwen/Qwen3.5-4B \
+    --dataset score.npy --nsamples 512 --bits 4 --output layers.json
+torchrun --nproc_per_node=3 -m auto_round quantize Qwen/Qwen3.5-4B ... --bits 4 --layer_config "$(cat layers.json)" \
+    --nsamples 8192 --bap_epochs 2 --output_dir out/s1
+```
+
+`...` stands for the other arguments of [Stage 1](#stage-1-block-ap). Then run stage 2 on `out/s1` as usual.
+
+* `--bits` names the checkpoint whose size the result keeps. For the size of a uniform W3, give the widths 2 to 4.
+* `--dataset` takes the files of [Calibration data](#calibration-data). Use rows that no training run sees. With prompt
+  lengths only the responses count.
+* `--moved` (default 0.1) is about the share of the weights that gets another width. The expected gain of a swap is too
+  optimistic, so swaps with a small one do as much harm as good. With all of them (0.19 of the weights), the 4B at the
+  size of W3 was no better than the uniform one; with half of them (0.10) it was.
+* `--scores FILE` keeps the scores. A later run with another `--moved`, or with the size of another of the checkpoints,
+  reads them and takes seconds.
+* Linears that vLLM fuses (query, key and value; gate and up; `in_proj_qkv` and `in_proj_z`; `in_proj_a` and
+  `in_proj_b`) get the same width.
+* Under `torchrun` the ranks share the rows. The model has to fit on each GPU with the activations of one row.
+* Mixtures of experts are not supported.
+
+Mean KL per token of `auto_round eval` after stage 2, on 64 / 192 chats that are not in the calibration data. Group size
+128, 8192 rows and 2 passes in stage 1, 28672 rows in stage 2, one run each:
+
+| Model and size | Uniform | Chosen widths | Short runs |
+| --- | --- | --- | --- |
+| 0.8B, W4 | 0.01093 / 0.01182 | 0.01019 / 0.01114 | 512 rows, 2 passes |
+| 4B, W4 | 0.01010 / 0.00978 | 0.00969 / 0.00947 | 8192 rows, 2 passes |
+| 4B, W3 | 0.03342 / 0.03196 | 0.03259 / 0.03134 | 8192 rows, 2 passes |
+
+Two runs of the same settings differ by 0.3 to 0.8%. The 4B rows took the widths from full-length uniform runs. From runs
+with 512 rows the expected damage at the size of W4 is about the same (0.92 of the uniform one, against 0.91). At the size
+of W3 it is a little higher (0.90 against 0.89), and 2048 rows are the safer choice there.
+
+The mean hides one loss: on names in the reasoning about Japanese questions, the KL of the 4B was 9 to 10% higher than
+with uniform widths.
+
 ## Speed and interrupted runs of stage 1
 
 * `--bap_micro_tokens N` joins the rows of a step along the tokens, up to N tokens per forward pass. The loss is
