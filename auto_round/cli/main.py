@@ -547,6 +547,9 @@ def tune(args):
 
     layer_config = {}
     if args.layer_config:
+        if args.layer_config.endswith(".json") and os.path.isfile(args.layer_config):
+            with open(args.layer_config) as f:
+                args.layer_config = f.read()
         layer_config = parse_layer_config_arg(args.layer_config)
         args.layer_config = layer_config
 

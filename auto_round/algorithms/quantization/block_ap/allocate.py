@@ -13,13 +13,16 @@
 # limitations under the License.
 """``auto_round allocate``: the bit width of every linear of a dense model, chosen from short uniform runs of Block-AP.
 
+    auto_round allocate <BF16 model> --bits 4 --dataset rows.npy --output layers.json --runs_dir out/short \\
+        -- <the arguments of quantize for the full run>
     auto_round allocate out/w3 out/w4 out/w5 --ref_model <BF16 model> --dataset rows.npy --bits 4 --output layers.json
-    torchrun --nproc_per_node=3 -m auto_round allocate ...      (several GPUs: the ranks share the rows)
+    torchrun --nproc_per_node=3 -m auto_round allocate ...      (several GPUs)
 
-The checkpoints are uniform runs of ``auto_round quantize --alg_configs block_ap``, one per bit width. They only tell
-how large the error of a linear is after the training (on Qwen3.5-4B 0.2 to 1.1 times its rounding error), and short
-runs are enough for that. The result has the stored size of the uniform checkpoint of ``--bits`` and goes to ``quantize
---layer_config`` for the full run.
+It needs one uniform run of ``auto_round quantize --alg_configs block_ap`` per bit width. The first form makes them,
+with fewer rows and passes than the full run; the second form takes them as given. They only tell how large the error of
+a linear is after the training (on Qwen3.5-4B 0.2 to 1.1 times its rounding error), and short runs are enough for that.
+The result has the stored size of the uniform run of ``--bits`` and goes to ``quantize --layer_config``, for the full
+run.
 
 For a small error ``dW`` of the weights the KL divergence of the model's next-token distributions grows by
 
@@ -41,6 +44,9 @@ import argparse
 import json
 import math
 import os
+import shlex
+import subprocess
+import sys
 import time
 from functools import reduce
 
@@ -238,6 +244,46 @@ def row_scores(model, checkpoints: list, seqs: list[dict], seed: int = 1, log=No
     return scores, np.array([max(0, len(s["ids"]) - 1 - int(s["score_from"])) for s in seqs])
 
 
+def quantize_command(model: str, arguments: list[str], *extra: str) -> list[str]:
+    """The arguments of ``auto_round`` for a Block-AP run: the user's, then ``extra`` (the last of two counts)."""
+    return ["quantize", model, "--alg_configs", "block_ap", "--format", "llm_compressor", *arguments, *extra]
+
+
+def short_runs(args, arguments: list[str], widths: list[int]) -> list[str]:
+    """Make the uniform runs ``<runs_dir>/w<bits>`` and return their directories. A run with the same arguments that is
+    there already is taken as it is. Every rank of ``torchrun`` starts its rank of the runs."""
+    rank, commands = int(os.environ.get("RANK", "0")), {}
+    for bits in widths:
+        output = os.path.join(args.runs_dir, f"w{bits}")
+        short = ("--nsamples", str(args.run_nsamples), "--bap_epochs", str(args.run_epochs), "--bits", str(bits))
+        command = quantize_command(args.models[0], arguments, *short, "--output_dir", output)
+        done = None
+        if os.path.exists(output + ".json"):
+            with open(output + ".json") as f:
+                done = json.load(f)
+        if os.path.exists(output) and done != command:
+            raise SystemExit(
+                f"auto_round allocate: {output} is unfinished or from other arguments; delete it or change --runs_dir"
+            )
+        commands[output] = None if done == command and os.path.exists(output) else command
+    os.makedirs(args.runs_dir, exist_ok=True)
+    for i, (output, command) in enumerate(commands.items()):
+        if command is None:
+            continue
+        env = dict(os.environ)
+        if int(env.get("WORLD_SIZE", "1")) > 1:  # the run has a rendezvous of its own, next to torchrun's
+            env.update(MASTER_PORT=str(int(env["MASTER_PORT"]) + 1 + i), TORCHELASTIC_USE_AGENT_STORE="False")
+        if rank == 0:
+            print(f"[allocate] auto_round {shlex.join(command)}", flush=True)
+        code = subprocess.run([sys.executable, "-m", "auto_round", *command], env=env, check=False).returncode
+        if code != 0:
+            raise SystemExit(f"auto_round allocate: the run for {output} failed (exit code {code})")
+        if rank == 0:
+            with open(output + ".json", "w") as f:
+                json.dump(command, f)
+    return list(commands)
+
+
 def _measure(args, checkpoints: list) -> dict | None:
     """The scores of ``--nsamples`` rows, shared by the ranks (on rank 0, None on the others)."""
     from auto_round.eval.kld import load_model, load_sequences, parse_device_map
@@ -308,11 +354,12 @@ def build_allocate_parser(*, prog: str = "auto_round allocate") -> argparse.Argu
         prog=prog, description=__doc__.split("\n\n")[0], formatter_class=argparse.ArgumentDefaultsHelpFormatter
     )
     p.add_argument(
-        "checkpoints",
+        "models",
         nargs="+",
-        help="Uniform Block-AP checkpoints, a width each (or the directories quantize wrote them in).",
+        help="The BF16 model, with --runs_dir; or uniform Block-AP checkpoints that are there already, a width each "
+        "(or the directories quantize wrote them in), with --ref_model.",
     )
-    p.add_argument("--ref_model", required=True, help="The BF16 model they were quantized from.")
+    p.add_argument("--ref_model", default=None, help="The BF16 model the given checkpoints were quantized from.")
     p.add_argument(
         "--dataset",
         required=True,
@@ -320,12 +367,23 @@ def build_allocate_parser(*, prog: str = "auto_round allocate") -> argparse.Argu
         "only the responses count).",
     )
     p.add_argument("--nsamples", type=int, default=512, help="Rows to score (the first ones).")
-    p.add_argument("--bits", type=int, required=True, help="The result has the size of the checkpoint of this width.")
+    p.add_argument("--bits", type=int, required=True, help="The result has the size of a uniform run of this width.")
     p.add_argument("--moved", type=float, default=0.1, help="About this share of the weights gets another width.")
     p.add_argument("--output", required=True, help="The .json to write, for quantize --layer_config.")
     p.add_argument("--scores", default=None, help="A .npz to keep the scores in; a later run reads them from it.")
     p.add_argument("--device_map", default="0", help="The device (torchrun: every rank takes its own GPU).")
     p.add_argument("--seed", type=int, default=1, help="Seed of the drawn labels.")
+    g = p.add_argument_group(
+        "Uniform runs",
+        "Made here from the BF16 model. After a '--' follow the arguments of quantize for the full run; the rows, the "
+        "passes and the width are replaced.",
+    )
+    g.add_argument("--runs_dir", default=None, help="Where the runs are written, to w<bits>. Finished ones are kept.")
+    g.add_argument(
+        "--widths", default=None, help="Bit widths to choose from, as 3,4,5 (default: --bits and its neighbors)."
+    )
+    g.add_argument("--run_nsamples", type=int, default=512, help="Rows of a run.")
+    g.add_argument("--run_epochs", type=int, default=2, help="Passes of a run over its rows.")
     return p
 
 
@@ -335,11 +393,32 @@ def run_allocate(argv=None) -> dict | None:
     from auto_round.eval.kld import resolve_checkpoint
 
     parser = build_allocate_parser()
-    args = parser.parse_args(argv)
-    if len(args.checkpoints) < 2 or not 0 < args.moved <= 1:
-        parser.error("give at least two checkpoints and 0 < --moved <= 1")
-    resolve_adapter(args.ref_model)  # dense models only
-    paths = [os.path.abspath(resolve_checkpoint(c)) for c in args.checkpoints]
+    argv = list(sys.argv[1:] if argv is None else argv)
+    split = argv.index("--") if "--" in argv else len(argv)
+    args, arguments = parser.parse_args(argv[:split]), argv[split + 1 :]
+    if not 0 < args.moved <= 1:
+        parser.error("give 0 < --moved <= 1")
+    if args.runs_dir:
+        taken = {"--bits", "--output_dir", "--layer_config"} & {a.split("=")[0] for a in arguments}
+        if len(args.models) != 1 or args.ref_model or taken:
+            parser.error(
+                "--runs_dir takes one BF16 model, no --ref_model, and none of --bits, --output_dir and "
+                "--layer_config after the '--'"
+            )
+        widths = [args.bits - 1, args.bits, args.bits + 1]
+        if args.widths:
+            widths = sorted({int(b) for b in args.widths.split(",")})
+        if args.bits not in widths or len(widths) < 2:
+            parser.error(f"--widths must hold --bits {args.bits} and another width")
+        args.ref_model = args.models[0]
+        resolve_adapter(args.ref_model)  # dense models only
+        paths = short_runs(args, arguments, widths)
+    else:
+        if len(args.models) < 2 or not args.ref_model or arguments or args.widths:
+            parser.error("give the BF16 model and --runs_dir, or at least two checkpoints and --ref_model")
+        resolve_adapter(args.ref_model)
+        paths = args.models
+    paths = [os.path.abspath(resolve_checkpoint(c)) for c in paths]
     data = None
     if args.scores and os.path.exists(args.scores):
         with np.load(args.scores) as f:
@@ -370,5 +449,9 @@ def run_allocate(argv=None) -> dict | None:
     config = allocate(names, shapes, formats, data["scores"], args.bits, args.moved)
     with open(args.output, "w") as f:
         json.dump(config, f, indent=1)
-    print(f"[allocate] wrote {args.output}, for quantize --bits {args.bits} --layer_config", flush=True)
+    print(f"[allocate] wrote {args.output}. The full run:", flush=True)
+    full = quantize_command(
+        args.ref_model, arguments or ["..."], "--bits", str(args.bits), "--layer_config", args.output
+    )
+    print(f"[allocate] auto_round {shlex.join(full)} --output_dir ...", flush=True)
     return config

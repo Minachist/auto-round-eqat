@@ -380,7 +380,10 @@ def build_quantize_parser(*, prog: str = "auto_round quantize") -> argparse.Argu
     )
     rt.set_defaults(disable_trust_remote_code=True)
     rt.add_argument(
-        "--layer_config", default=None, type=str, help="Per-layer quantization overrides encoded as JSON-like text."
+        "--layer_config",
+        default=None,
+        type=str,
+        help="Per-layer quantization overrides encoded as JSON-like text, or a .json file that holds them.",
     )
     rt.add_argument(
         "--shared_layers",

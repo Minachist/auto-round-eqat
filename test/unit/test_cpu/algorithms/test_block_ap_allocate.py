@@ -15,6 +15,9 @@
 
 import itertools
 import json
+import os
+import types
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -256,6 +259,97 @@ def test_kept_scores_are_used_for_the_same_inputs_only(tmp_path):
         A.run_allocate([*argv, "--seed", "2"])
 
 
+def _fake_runs(monkeypatch, fail=()):
+    """subprocess.run that records the runs and leaves a checkpoint of the asked width."""
+    ran = []
+
+    def run(command, env, check):
+        ran.append((command[2:], env))
+        option = {k: v for k, v in itertools.pairwise(command) if k.startswith("--")}
+        bits = int(option["--bits"])
+        if bits in fail:
+            os.makedirs(option["--output_dir"])
+            return types.SimpleNamespace(returncode=1)
+        shapes = {"model.layers.0.a": (4, 64)}
+        _write_checkpoint(Path(option["--output_dir"]), shapes, dict.fromkeys(shapes, (bits, 32)))
+        return types.SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(A.subprocess, "run", run)
+    return ran
+
+
+def _runs_args(tmp_path, *extra):
+    argv = [
+        "bf16",
+        "--bits",
+        "4",
+        "--dataset",
+        "rows.npy",
+        "--output",
+        "out.json",
+        "--runs_dir",
+        str(tmp_path / "runs"),
+    ]
+    return A.build_allocate_parser().parse_args([*argv, *extra])
+
+
+def test_short_runs(tmp_path, monkeypatch):
+    ran = _fake_runs(monkeypatch)
+    user = ["--dataset", "calib.npy", "--nsamples", "8192", "--bap_epochs", "3", "--group_size", "32"]
+    paths = A.short_runs(_runs_args(tmp_path), user, [3, 4, 5])
+    assert paths == [str(tmp_path / "runs" / f"w{b}") for b in (3, 4, 5)] and len(ran) == 3
+    from auto_round.cli.parser import build_quantize_parser
+
+    for (command, _env), bits, path in zip(ran, (3, 4, 5), paths):
+        assert command[:3] == ["auto_round", "quantize", "bf16"]
+        a = build_quantize_parser().parse_known_args(command[2:])[0]
+        assert (a.nsamples, a.bits, a.group_size, a.output_dir) == (512, bits, 32, path)
+        assert a.dataset == "calib.npy" and command[-1] == path
+        assert command[::-1][command[::-1].index("--bap_epochs") - 1] == "2"
+    # finished runs of the same arguments are kept, others are refused
+    assert A.short_runs(_runs_args(tmp_path), user, [3, 4, 5]) == paths and len(ran) == 3
+    assert len(A.short_runs(_runs_args(tmp_path), user, [3, 4, 5, 6])) == 4 and len(ran) == 4
+    with pytest.raises(SystemExit, match="other arguments"):
+        A.short_runs(_runs_args(tmp_path, "--run_nsamples", "256"), user, [3, 4, 5])
+    assert len(ran) == 4
+
+
+def test_a_failed_run_stops_and_is_not_taken_later(tmp_path, monkeypatch):
+    ran = _fake_runs(monkeypatch, fail=(4,))
+    with pytest.raises(SystemExit, match="failed"):
+        A.short_runs(_runs_args(tmp_path), [], [3, 4, 5])
+    assert len(ran) == 2
+    with pytest.raises(SystemExit, match="unfinished"):
+        A.short_runs(_runs_args(tmp_path), [], [3, 4, 5])
+
+
+def test_the_runs_of_torchrun_have_their_own_rendezvous(tmp_path, monkeypatch):
+    ran = _fake_runs(monkeypatch)
+    for key, value in {"WORLD_SIZE": "2", "RANK": "0", "LOCAL_RANK": "0", "MASTER_PORT": "29500"}.items():
+        monkeypatch.setenv(key, value)
+    A.short_runs(_runs_args(tmp_path), [], [3, 4])
+    assert [env["MASTER_PORT"] for _c, env in ran] == ["29501", "29502"]
+    assert all(env["TORCHELASTIC_USE_AGENT_STORE"] == "False" for _c, env in ran)
+
+
+def test_the_forms_of_the_command_are_not_mixed(tmp_path):
+    common = ["--bits", "4", "--dataset", "rows.npy", "--output", str(tmp_path / "out.json")]
+    runs = ["--runs_dir", str(tmp_path / "runs")]
+    for bad in (
+        ["bf16", *common],
+        ["w3", "w4", *common],
+        ["w3", "w4", "--ref_model", "bf16", *common, "--", "--nsamples", "8"],
+        ["bf16", "--ref_model", "bf16", *common, *runs],
+        ["bf16", "bf16", *common, *runs],
+        ["bf16", *common, *runs, "--widths", "5,6"],
+        ["bf16", *common, *runs, "--", "--bits", "3"],
+        ["bf16", *common, *runs, "--", "--output_dir=x"],
+    ):
+        with pytest.raises(SystemExit):
+            A.run_allocate(bad)
+    assert not (tmp_path / "runs").exists()
+
+
 def test_overview_and_help_know_the_command(capsys):
     from auto_round.cli import main
 
@@ -263,3 +357,24 @@ def test_overview_and_help_know_the_command(capsys):
     main._print_help("allocate")
     assert "--moved" in capsys.readouterr().out
     assert "allocate" in main._OVERVIEW_DESCRIPTION
+
+
+def test_quantize_reads_a_layer_config_file(tmp_path, monkeypatch):
+    from auto_round.cli import main
+
+    class Stop(Exception):
+        pass
+
+    seen = []
+
+    def parse(text):
+        seen.append(text)
+        raise Stop
+
+    monkeypatch.setattr("auto_round.utils.parse_layer_config_arg", parse)
+    config = '{"model.layers.0.a": {"bits": 3}}'
+    (tmp_path / "layers.json").write_text(config)
+    for given in (str(tmp_path / "layers.json"), config):
+        with pytest.raises(Stop):
+            main.start(argv=["model", "--layer_config", given])
+    assert seen == [config, config]
