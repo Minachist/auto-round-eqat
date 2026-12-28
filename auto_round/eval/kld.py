@@ -281,11 +281,26 @@ def _layer_args(qcfg: dict, names) -> dict:
     return out
 
 
+def _unpacked(get, name: str, bits: int, group_size: int, sym: bool, device) -> tuple[torch.Tensor, torch.Tensor]:
+    """(the integers less their zero points [out, in] int16, the scales [out, groups] fp32) of a pack-quantized linear,
+    ``get`` reading a tensor of the checkpoint by its key."""
+    from compressed_tensors.compressors.pack_quantized.helpers import unpack_from_int32
+
+    shape = torch.Size(get(name + ".weight_shape").tolist())
+    scale = get(name + ".weight_scale").to(device, torch.float32)
+    q = unpack_from_int32(get(name + ".weight_packed").to(device), bits, shape).to(torch.int16)
+    if not sym:
+        zp = unpack_from_int32(
+            get(name + ".weight_zero_point").to(device), bits, (shape[0], scale.shape[-1]), packed_dim=0
+        )
+        q = q - zp.to(torch.int16).repeat_interleave(group_size, dim=1)[:, : shape[1]]
+    return q, scale
+
+
 @torch.no_grad()
 def apply_checkpoint(model, ckpt: str) -> dict:
     """Write a pack-quantized compressed-tensors checkpoint over model in place. Every quantized linear of the
     checkpoint must land on a parameter of the model (one left out would score the reference's weight)."""
-    from compressed_tensors.compressors.pack_quantized.helpers import unpack_from_int32
     from safetensors import safe_open
 
     with open(os.path.join(ckpt, "config.json")) as f:
@@ -314,15 +329,8 @@ def apply_checkpoint(model, ckpt: str) -> dict:
         if target.device.type == "meta":
             raise ValueError(f"{name}: the model holds it on the meta device (offloaded); place it on a device")
         dev = target.device
-        shape = torch.Size(get(name + ".weight_shape").tolist())
-        scale = get(name + ".weight_scale").to(dev, torch.float32)
-        q = unpack_from_int32(get(name + ".weight_packed").to(dev), bits, shape).to(torch.float32)
-        if not sym:
-            zp = unpack_from_int32(
-                get(name + ".weight_zero_point").to(dev), bits, (shape[0], scale.shape[-1]), packed_dim=0
-            )
-            q = q - zp.to(torch.float32).repeat_interleave(gs, dim=1)[:, : shape[1]]
-        w = q * scale.repeat_interleave(gs, dim=1)[:, : shape[1]]
+        q, scale = _unpacked(get, name, bits, gs, sym, dev)
+        w = q.to(torch.float32) * scale.repeat_interleave(gs, dim=1)[:, : q.shape[1]]
         if w.shape != target.shape:
             raise ValueError(f"{name}: dequantized {tuple(w.shape)} vs model {tuple(target.shape)}")
         target.copy_(w.to(target.dtype))
