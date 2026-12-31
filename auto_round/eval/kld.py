@@ -313,6 +313,11 @@ def apply_checkpoint(model, ckpt: str) -> dict:
                 where[key] = path
     names = sorted(k[: -len(".weight_packed")] for k in where if k.endswith(".weight_packed"))
     layer_args = _layer_args(qcfg, names)
+    head = getattr(model, "lm_head", None)
+    tied = head is not None and head.weight is model.get_input_embeddings().weight
+    if tied and any(k.startswith("lm_head.weight") for k in where):
+        # a model that ties the head to the embedding, a checkpoint with a head of its own (auto_round rotate)
+        head.weight = torch.nn.Parameter(head.weight.detach().clone(), requires_grad=False)
     params = dict(model.named_parameters())
     missing = [n for n in names if n + ".weight" not in params]
     if missing:
