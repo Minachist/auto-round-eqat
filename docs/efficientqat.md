@@ -27,6 +27,7 @@ implementation is a new one on top of AutoRound's block pipeline. The main diffe
 * The fake quantization and the RMSNorms of the Qwen3.5 family have fused Triton kernels.
 * Stage 1 can do with half to a quarter of the multiply-adds: the loss of a step from a share of the tokens, and a solve
   for the projections that write to the residual stream ([Fewer multiply-adds](#fewer-multiply-adds)).
+* The residual stream can be rotated before both stages ([Rotating the residual stream](#rotating-the-residual-stream)).
 * The calibration pools (block inputs and reference outputs) can be stored as int8 or in files.
 
 ## Requirements
@@ -219,6 +220,52 @@ of W3 it is a little higher (0.90 against 0.89), and `--run_nsamples 2048` is th
 
 The mean hides one loss: on names in the reasoning about Japanese questions, the KL of the 4B was 9 to 10% higher than
 with uniform widths.
+
+## Rotating the residual stream
+
+`auto_round rotate` changes the coordinates of the residual stream of a BF16 model once, before both stages, and folds the
+rotation into the weights ([OptRot](https://arxiv.org/abs/2512.24124)). The output is a BF16 model with the same outputs, whose
+weights lose less when they are rounded. Dense Qwen3.5-architecture models only (`qwen3_5`).
+
+```bash
+python -m auto_round rotate Qwen3.5-9B --dataset calib-s1.npy --output_dir out/rotated
+torchrun --nproc_per_node=3 -m auto_round quantize out/rotated --alg_configs block_ap ... --output_dir out/s1
+torchrun --nproc_per_node=3 -m auto_round refine out/s1 --teacher_model out/rotated ... --output_dir out/s2
+python -m auto_round eval out/s2 --ref_model Qwen3.5-9B --kld_dataset ...
+```
+
+* The rotated model is the model of `quantize` and the teacher of `refine`. `refine` stops when the teacher and the checkpoint
+  have different coordinates (`residual_rotation` in their `config.json`). Token probes are measured on the rotated model.
+  `eval` compares with the original one.
+* The matrix is learned from the weights alone. The calibration rows only show which coordinates hold the most energy: 16
+  rows of at least 512 tokens.
+* The strongest coordinate stays out of the rotation, with its own gains in the RMSNorms. In Qwen3.5-9B one coordinate holds 55%
+  of the energy that the layers read. Rotated with the others, it made the training of Block-AP fail (a KL of 0.70 / 0.57).
+* `--keep N` leaves out the N strongest coordinates (default: 1). `--keep auto` chooses N for `--bits`, `--asym` and
+  `--group_size` by the error of 8 layers with rounded weights, without training, and says when no gain is to be expected.
+  It takes about a minute for the 9B. On the 2B, 8 coordinates gave the same KL after training as 1.
+* The head gets the gains of the final norm, so a model that ties it to the embedding (0.8B, 2B and 4B) gets a head of its own. That
+  adds 0.5, 1.0 and 1.3 GB in BF16. For the 9B and the 27B nothing is added.
+* The MTP layer rotates too. This is an approximation, because it shares the head with the model but has a final norm of its own.
+  The model checks every draft, so its output does not depend on it. The 9B in W4 ran in vLLM without changes, and 70.1% of the
+  drafted tokens were accepted, against 71.5% without the rotation (12 prompts, 3 draft tokens, temperature 0).
+* The learning holds the weights of the quantized linears on the GPU in BF16 (15 GB for the 9B). `--low_gpu_mem_usage` sends them
+  there one by one in every step, which took 10 minutes for the 9B on an RTX 3090.
+
+Measured with group size 128, one run each. The KL is the one of `auto_round eval` on 64 / 192 chats that are not in the
+calibration data.
+
+| Model | Runs | KL, original | KL, rotated | Ratio |
+| --- | --- | --- | --- | --- |
+| 9B W4 | stage 1 (4096 rows, 2 passes) and stage 2 (8176 rows) | 0.00958 / 0.00895 | 0.00796 / 0.00733 | 0.83 / 0.82 |
+| 0.8B W4 | stage 1 (8192 rows, 2 passes) and stage 2 (28672 rows) | 0.01093 / 0.01182 | 0.00946 / 0.01024 | 0.87 / 0.87 |
+| 2B W4 | stage 1 (512 rows, 2 passes) | 0.0216 / 0.0206 | 0.0176 / 0.0169 | 0.82 / 0.82 |
+| 2B W3 | stage 1 (512 rows, 2 passes) | 0.0847 / 0.0807 | 0.0705 / 0.0665 | 0.83 / 0.82 |
+| 2B W2 asymmetric | stage 1 (512 rows, 2 passes) | 0.457 / 0.436 | 0.410 / 0.388 | 0.90 / 0.89 |
+| 0.8B W3 | stage 1 (512 rows, 2 passes) | 0.0689 / 0.0692 | 0.0637 / 0.0637 | 0.92 / 0.92 |
+| 0.8B W2 asymmetric | stage 1 (512 rows, 2 passes) | 0.365 / 0.346 | 0.368 / 0.357 | 1.01 / 1.03 |
+
+A second run of the 0.8B differs by 0.6 to 0.8%.
 
 ## Speed and interrupted runs of stage 1
 

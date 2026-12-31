@@ -67,7 +67,8 @@ commands:
   eval          Evaluate a quantized or original model.
   refine        Train the scales of a quantized checkpoint end to end (E2E-QP).
   allocate      Choose the bit width of every layer from short uniform runs of Block-AP.
-  help [topic]  Show this overview, or the help of `quantize`/`list`/`eval`/`refine`/`allocate`.
+  rotate        Rotate the residual stream of a BF16 model before Block-AP.
+  help [topic]  Show this overview, or the help of `quantize`/`list`/`eval`/`refine`/`allocate`/`rotate`.
 
 examples:
   auto_round --model facebook/opt-125m --bits 4 --group_size 128
@@ -752,7 +753,7 @@ def run_eval(argv=None):
 
 def _normalize_cli_invocation(argv):
     """Normalize legacy invocation styles to (command, rest_argv)."""
-    if argv and argv[0] in {"quantize", "list", "eval", "refine", "allocate", "help"}:
+    if argv and argv[0] in {"quantize", "list", "eval", "refine", "allocate", "rotate", "help"}:
         return argv[0], argv[1:]
     if "--list" in argv:
         normalized = list(argv)
@@ -785,6 +786,11 @@ def _print_help(topic=None):
 
         build_allocate_parser().print_help()
         return
+    if topic == "rotate":
+        from auto_round.algorithms.transforms.residual_rotation.cli import build_rotate_parser
+
+        build_rotate_parser().print_help()
+        return
     _print_overview_help()
 
 
@@ -815,6 +821,11 @@ def run():
             from auto_round.algorithms.quantization.block_ap.allocate import run_allocate
 
             run_allocate(command_argv)
+            return
+        if command == "rotate":
+            from auto_round.algorithms.transforms.residual_rotation.cli import run_rotate
+
+            run_rotate(command_argv)
             return
         start(argv=command_argv)
     except ConfigResolutionError as error:

@@ -563,8 +563,9 @@ def build_root_parser() -> argparse.ArgumentParser:
     subparsers.add_parser("eval", help="Evaluate a model.", add_help=False)
     subparsers.add_parser("refine", help="Train the scales of a quantized checkpoint end to end.", add_help=False)
     subparsers.add_parser("allocate", help="Choose the bit width of every layer from short runs.", add_help=False)
+    subparsers.add_parser("rotate", help="Rotate the residual stream of a BF16 model.", add_help=False)
     help_parser = subparsers.add_parser("help", help="Show help for the CLI or a subcommand.")
     help_parser.add_argument(
-        "topic", nargs="?", choices=["quantize", "list", "eval", "refine", "allocate"], default=None
+        "topic", nargs="?", choices=["quantize", "list", "eval", "refine", "allocate", "rotate"], default=None
     )
     return parser

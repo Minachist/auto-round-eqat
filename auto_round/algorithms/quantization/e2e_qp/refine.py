@@ -56,5 +56,8 @@ def refine_and_save(model: str, config: E2EQPConfig, output_dir: str | None = No
 
         return train_scales_ml5(resolve_defaults(config, "mistral_large5"), ckpt, output_dir)
     from auto_round.algorithms.quantization.e2e_qp.dense import train_scales
+    from auto_round.algorithms.transforms.residual_rotation.rotation import check_same_coordinates
+
+    check_same_coordinates(ckpt, config.teacher_model)
 
     return train_scales(resolve_defaults(config, "dense"), ckpt, output_dir)
